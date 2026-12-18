@@ -124,6 +124,22 @@ class Storage:
             db.execute("DELETE FROM food_logs WHERE id=? AND user_id=?", (entry.id, user_id))
         return entry
 
+    def correct_last_today_grams(self, user_id: int, grams: float) -> LogEntry | None:
+        if grams <= 0:
+            return None
+        entries, _ = self.today(user_id)
+        if not entries:
+            return None
+        entry = entries[-1]
+        factor = grams / entry.grams if entry.grams else 0
+        nutrients = tuple(round(value * factor, 1) for value in (entry.kcal, entry.protein, entry.fat, entry.carbs))
+        with self._connect() as db:
+            db.execute(
+                "UPDATE food_logs SET grams=?,kcal=?,protein=?,fat=?,carbs=? WHERE id=? AND user_id=?",
+                (grams, *nutrients, entry.id, user_id),
+            )
+        return LogEntry(entry.id, entry.name, grams, *nutrients, entry.logged_at)
+
     def users_due_for_reminder(self, now_utc: datetime) -> list[dict]:
         with self._connect() as db:
             users = [dict(row) for row in db.execute("SELECT * FROM users WHERE reminder_time IS NOT NULL")]

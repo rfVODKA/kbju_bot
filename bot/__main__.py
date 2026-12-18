@@ -38,9 +38,11 @@ HELP = (
     "• Для штрихкода отправь его цифрами или фото, где код хорошо виден.\n\n"
     "/today — калории и БЖУ за сегодня\n"
     "/undo — удалить последнюю запись за сегодня\n"
+    "/cancel — отменить ожидание веса после сканирования штрихкода\n"
     "/target 2000 120 70 220 — цель: ккал, белки, жиры, углеводы\n"
     "/reminder 21:00 — ежедневное напоминание; /reminder off — выключить\n"
     "/timezone Asia/Novosibirsk — часовой пояс\n\n"
+    "Число в конце без единицы считается граммами: «гречка 80». Для просто «гречки» покажу сухую и варёную.\n"
     "Данные приблизительные и не заменяют этикетку продукта или медицинскую рекомендацию."
 )
 
@@ -130,6 +132,14 @@ async def reminder(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(f"Готово! Напомню ежедневно в {value} ({timezone_name}).")
 
 
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    pending = context.application.bot_data.setdefault("pending_scans", {})
+    if pending.pop(_user_id(update), None):
+        await update.effective_message.reply_text("Ожидание веса упаковки отменено.")
+    else:
+        await update.effective_message.reply_text("Сейчас нечего отменять.")
+
+
 async def set_timezone(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if len(context.args) != 1:
         current = context.application.bot_data["storage"].get_user(_user_id(update))["timezone"]
@@ -145,7 +155,25 @@ async def set_timezone(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.effective_message.reply_text(f"Часовой пояс установлен: {name}.")
 
 
-async def _offer_foods(update: Update, context: ContextTypes.DEFAULT_TYPE, foods: list[Food], grams: float, original: str) -> None:
+def _serving_grams(food: Food, grams: float | None, pieces: float | None = None) -> float:
+    if grams is not None:
+        return grams
+    serving = food.default_grams or 100.0
+    return serving * (pieces if pieces is not None else 1)
+
+
+def _save_food(storage: Storage, user_id: int, food: Food, grams: float):
+    return storage.add_entry(user_id, food.name, grams, scale_nutrients(food, grams))
+
+
+async def _offer_foods(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    foods: list[Food],
+    grams: float | None,
+    original: str,
+    pieces: float | None = None,
+) -> None:
     if not foods:
         await update.effective_message.reply_text(
             "Не нашёл продукт с полными данными КБЖУ. Попробуй уточнить название или отправить штрихкод.\n"
@@ -158,34 +186,90 @@ async def _offer_foods(update: Update, context: ContextTypes.DEFAULT_TYPE, foods
     for pending_key, pending_value in list(pending.items()):
         if now - pending_value.get("created_at", 0) > 3600:
             pending.pop(pending_key, None)
-    pending[(update.effective_user.id, key)] = {"foods": foods, "grams": grams, "original": original, "created_at": now}
+    weights = [_serving_grams(food, grams, pieces) for food in foods]
+    pending[(update.effective_user.id, key)] = {"foods": foods, "weights": weights, "original": original, "created_at": now}
     buttons = []
-    for index, food in enumerate(foods):
-        macros = scale_nutrients(food, grams)
-        title = food.name[:45]
-        label = f"{title} · {_fmt(macros[0])} ккал"
+    for index, (food, weight) in enumerate(zip(foods, weights)):
+        macros = scale_nutrients(food, weight)
+        title = food.name[:38]
+        label = f"{title} · {_fmt(weight)} г · {_fmt(macros[0])} ккал"
         buttons.append([InlineKeyboardButton(label[:60], callback_data=f"pick:{key}:{index}")])
     buttons.append([InlineKeyboardButton("Отмена", callback_data=f"cancel:{key}")])
-    msg = f"Нашёл варианты для <b>{html.escape(original[:100])}</b>. Выбери продукт ({_fmt(grams)} г):"
+    msg = f"Нашёл варианты для <b>{html.escape(original[:100])}</b>. Выбери продукт; вес указан на кнопке:"
     await update.effective_message.reply_text(msg, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(buttons))
+
+
+def _is_weight_correction(raw: str, request) -> bool:
+    if request.grams is None:
+        return False
+    query = request.query.lower().replace("ё", "е").strip()
+    return query.startswith(("так он", "он", "это", "там", "вес", "исправь", "на самом деле"))
+
+
+async def _record_barcode_food(update: Update, context: ContextTypes.DEFAULT_TYPE, food: Food, code: str) -> None:
+    storage: Storage = context.application.bot_data["storage"]
+    user_id = _user_id(update)
+    if food.package_grams is not None:
+        entry = _save_food(storage, user_id, food, food.package_grams)
+        await update.effective_message.reply_text(
+            f"Записал по штрихкоду {code}: {entry.name} — {_fmt(entry.grams)} г (вес упаковки из каталога).\n"
+            f"{_macros(entry.kcal, entry.protein, entry.fat, entry.carbs)}\n\nИтог дня: /today"
+        )
+        return
+    context.application.bot_data.setdefault("pending_scans", {})[user_id] = food
+    await update.effective_message.reply_text(
+        f"Нашёл: {food.name}. В каталоге не указан вес упаковки. Напиши её вес, например «130 г», "
+        "и я запишу продукт. Отменить: /cancel."
+    )
 
 
 async def find_food(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     raw = (message.text or "").strip()
+    request = parse_food_request(raw)
+    if request.grams is not None and (request.grams <= 0 or request.grams > 50000):
+        await message.reply_text("Проверь вес: укажи число больше 0 и не более 50 000 г.")
+        return
+    user_id = _user_id(update)
+    pending_scans = context.application.bot_data.setdefault("pending_scans", {})
+    pending_food = pending_scans.get(user_id)
+    filler = request.query.lower().replace("ё", "е").strip()
+    if pending_food and request.grams is not None and (
+        not filler or filler in {"так он", "он", "это", "там", "вес", "да он", "его"} or filler.startswith("на самом деле")
+    ):
+        pending_scans.pop(user_id, None)
+        entry = _save_food(context.application.bot_data["storage"], user_id, pending_food, request.grams)
+        await message.reply_text(
+            f"Записал: {entry.name} — {_fmt(entry.grams)} г.\n"
+            f"{_macros(entry.kcal, entry.protein, entry.fat, entry.carbs)}\n\nИтог дня: /today"
+        )
+        return
+
+    if _is_weight_correction(raw, request):
+        entry = context.application.bot_data["storage"].correct_last_today_grams(user_id, request.grams)
+        if entry:
+            await message.reply_text(
+                f"Исправил последнюю запись: {entry.name} — {_fmt(entry.grams)} г.\n"
+                f"{_macros(entry.kcal, entry.protein, entry.fat, entry.carbs)}\n\nИтог дня: /today"
+            )
+            return
+
     if raw.isdigit() and 8 <= len(raw) <= 14:
         food = await context.application.bot_data["catalog"].barcode(raw)
         if not food:
             await message.reply_text("Не нашёл этот штрихкод или у продукта нет полного КБЖУ в каталоге. Попробуй поискать по названию.")
             return
-        await _offer_foods(update, context, [food], 100, f"штрихкод {raw}")
+        await _record_barcode_food(update, context, food, raw)
         return
-    request = parse_food_request(raw)
+
+    if pending_food:
+        pending_scans.pop(user_id, None)
+
     if not request.query:
         await message.reply_text("Напиши название продукта, например: гречка варёная 180 г.")
         return
     foods = await context.application.bot_data["catalog"].search(request.query)
-    await _offer_foods(update, context, foods, request.grams, raw)
+    await _offer_foods(update, context, foods, request.grams, raw, request.pieces)
 
 
 async def choose_food(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -207,7 +291,7 @@ async def choose_food(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await query.edit_message_text("Не удалось выбрать продукт. Попробуй поискать ещё раз.")
         return
     food = foods[index]
-    grams = item["grams"]
+    grams = item["weights"][index]
     nutrients = scale_nutrients(food, grams)
     entry = context.application.bot_data["storage"].add_entry(query.from_user.id, food.name, grams, nutrients)
     pending.pop((query.from_user.id, key), None)
@@ -243,7 +327,7 @@ async def photo_barcode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not food:
         await update.effective_message.reply_text(f"Штрихкод {code} прочитан, но продукт не найден в каталоге или у него нет полного КБЖУ.")
         return
-    await _offer_foods(update, context, [food], 100, f"штрихкод {code}")
+    await _record_barcode_food(update, context, food, code)
 
 
 async def reminder_loop(application: Application) -> None:
@@ -271,6 +355,7 @@ async def post_init(application: Application) -> None:
     application.bot_data["storage"] = Storage(database_path, os.getenv("DEFAULT_TIMEZONE", "Asia/Novosibirsk"))
     application.bot_data["catalog"] = FoodCatalog(os.getenv("OFF_USER_AGENT", "KBJU Telegram Bot/1.0"))
     application.bot_data["pending"] = {}
+    application.bot_data["pending_scans"] = {}
     application.bot_data["reminder_task"] = asyncio.create_task(reminder_loop(application))
 
 
@@ -309,6 +394,7 @@ def main() -> None:
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("today", show_today))
     application.add_handler(CommandHandler("undo", undo))
+    application.add_handler(CommandHandler("cancel", cancel))
     application.add_handler(CommandHandler("target", set_target))
     application.add_handler(CommandHandler("reminder", reminder))
     application.add_handler(CommandHandler("timezone", set_timezone))
