@@ -17,11 +17,24 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(parse_food_request("банан 1,5 кг").grams, 1500)
         self.assertEqual(parse_food_request("молоко 250 мл").grams, 250)
 
-    def test_defaults_to_100_grams(self):
+    def test_missing_weight_is_left_for_food_serving_defaults(self):
         parsed = parse_food_request("банан")
-        self.assertEqual(parsed.grams, 100)
+        self.assertIsNone(parsed.grams)
         self.assertFalse(parsed.amount_was_given)
         self.assertEqual(parsed.query, "банан")
+
+    def test_parses_piece_count(self):
+        parsed = parse_food_request("банан 2 шт")
+        self.assertEqual(parsed.query, "банан")
+        self.assertEqual(parsed.pieces, 2)
+        self.assertIsNone(parsed.grams)
+        prefix_count = parse_food_request("2 банана")
+        self.assertEqual(prefix_count.query, "банана")
+        self.assertEqual(prefix_count.pieces, 2)
+
+    def test_local_fruit_average_servings(self):
+        self.assertEqual(local_search("банан")[0].default_grams, 120)
+        self.assertEqual(local_search("яблоко")[0].default_grams, 180)
 
     def test_local_search(self):
         foods = local_search("гречка")
@@ -37,13 +50,15 @@ class ParseTests(unittest.TestCase):
         food = Food("Тест", 100, 10, 5, 20)
         self.assertEqual(scale_nutrients(food, 150), (150, 15, 7.5, 30))
 
-    def test_open_food_facts_energy_conversion(self):
+    def test_open_food_facts_energy_conversion_and_pack_size(self):
         food = _food_from_product({
             "product_name": "Продукт",
+            "quantity": "1 x 130 г",
             "nutriments": {"energy_100g": 418.4, "proteins_100g": 3, "fat_100g": 2, "carbohydrates_100g": 4},
         })
         self.assertIsNotNone(food)
         self.assertEqual(food.kcal, 100)
+        self.assertEqual(food.package_grams, 130)
 
 
 class StorageTests(unittest.TestCase):
@@ -54,6 +69,9 @@ class StorageTests(unittest.TestCase):
             entries, totals = store.today(123)
             self.assertEqual(len(entries), 1)
             self.assertEqual(totals, (89, 1.1, 0.3, 22.8))
+            corrected = store.correct_last_today_grams(123, 130)
+            self.assertEqual(corrected.grams, 130)
+            self.assertEqual(corrected.kcal, 115.7)
             self.assertEqual(store.undo_today(123).id, entry.id)
             self.assertEqual(store.today(123)[0], [])
 

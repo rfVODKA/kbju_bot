@@ -21,36 +21,49 @@ class Food:
     carbs: float
     source: str = "Open Food Facts"
     barcode: str | None = None
+    default_grams: float | None = None
+    package_grams: float | None = None
 
 
 @dataclass(frozen=True)
 class FoodRequest:
     query: str
-    grams: float
+    grams: float | None
     amount_was_given: bool
+    pieces: float | None = None
 
 
 _AMOUNT = re.compile(
-    r"(?<!\w)(\d+(?:[.,]\d+)?)\s*(кг|килограмм(?:а|ов)?|грамм(?:а|ов)?|гр|г|мл|л|литр(?:а|ов)?)(?!\w)",
+    r"(?<!\w)(\d+(?:[.,]\d+)?)\s*(кг|килограмм(?:а|ов)?|грамм(?:а|ов)?|гр|г|мл|л|литр(?:а|ов)?|шт(?:\.?|ук(?:а|и|ов)?)|штук(?:а|и|ов)?|штука|штуки)(?!\w)",
     re.IGNORECASE,
 )
+_LEADING_COUNT = re.compile(r"^\s*(\d+)\s+(.+)$")
 
 
 def parse_food_request(text: str) -> FoodRequest:
-    """Extract a food description and optional metric amount (ml treated as g)."""
-    amount = 100.0
+    """Extract a food description, optional weight, or count of pieces."""
+    grams = None
+    pieces = None
     given = False
-    match = _AMOUNT.search(text)
     query = text
+    match = _AMOUNT.search(text)
     if match:
         quantity = float(match.group(1).replace(",", "."))
         unit = match.group(2).lower()
-        amount = quantity * (1000 if unit in {"кг", "л"} or unit.startswith("килограмм") or unit.startswith("литр") else 1)
+        if unit.startswith(("шт", "штук")) or unit in {"штука", "штуки"}:
+            pieces = quantity
+        else:
+            grams = quantity * (1000 if unit in {"кг", "л"} or unit.startswith("килограмм") or unit.startswith("литр") else 1)
         query = (text[:match.start()] + " " + text[match.end():]).strip(" ,.-")
         given = True
-    # Product descriptions are searched without case or surrounding whitespace.
+    else:
+        count = _LEADING_COUNT.match(text)
+        if count:
+            pieces = float(count.group(1))
+            query = count.group(2).strip()
+            given = True
     query = re.sub(r"\s+", " ", query).strip()
-    return FoodRequest(query=query, grams=amount, amount_was_given=given)
+    return FoodRequest(query=query, grams=grams, amount_was_given=given, pieces=pieces)
 
 
 def _normalize(text: str) -> str:
@@ -63,7 +76,13 @@ def _load_local_foods() -> list[tuple[Food, list[str]]]:
     path = Path(__file__).with_name("foods.json")
     records = json.loads(path.read_text(encoding="utf-8"))
     return [
-        (Food(record["name"], record["kcal"], record["protein"], record["fat"], record["carbs"], "Локальный справочник"), record["aliases"])
+        (
+            Food(
+                record["name"], record["kcal"], record["protein"], record["fat"], record["carbs"],
+                "Локальный справочник", default_grams=record.get("default_grams"),
+            ),
+            record["aliases"],
+        )
         for record in records
     ]
 
@@ -110,6 +129,32 @@ def _number(nutrients: dict[str, Any], *keys: str) -> float | None:
     return None
 
 
+_PACKAGE_UNIT = r"kg|кг|g|гр|г|ml|мл|l|л"
+
+
+def _to_grams(amount: float, unit: str) -> float | None:
+    unit = unit.lower()
+    grams = amount * (1000 if unit in {"kg", "кг", "l", "л"} else 1)
+    return grams if 1 <= grams <= 50000 else None
+
+
+def _package_grams(product: dict[str, Any]) -> float | None:
+    quantity = product.get("quantity")
+    if isinstance(quantity, str):
+        value = quantity.strip().lower().replace(",", ".")
+        multi = re.search(rf"(\d+(?:\.\d+)?)\s*(?:x|×|х|\*)\s*(\d+(?:\.\d+)?)\s*({_PACKAGE_UNIT})\b", value, re.IGNORECASE)
+        if multi:
+            return _to_grams(float(multi.group(1)) * float(multi.group(2)), multi.group(3))
+        single = re.search(rf"(\d+(?:\.\d+)?)\s*({_PACKAGE_UNIT})\b", value, re.IGNORECASE)
+        if single:
+            return _to_grams(float(single.group(1)), single.group(2))
+    amount = product.get("product_quantity")
+    unit = product.get("product_quantity_unit")
+    if isinstance(amount, (int, float)) and isinstance(unit, str):
+        return _to_grams(float(amount), unit)
+    return None
+
+
 def _food_from_product(product: dict[str, Any], barcode: str | None = None) -> Food | None:
     nutrients = product.get("nutriments") or {}
     kcal = _number(nutrients, "energy-kcal_100g", "energy-kcal")
@@ -124,7 +169,10 @@ def _food_from_product(product: dict[str, Any], barcode: str | None = None) -> F
         return None
     brands = product.get("brands")
     full_name = f"{name} ({brands})" if brands else str(name)
-    return Food(full_name[:100], round(kcal, 1), round(protein, 1), round(fat, 1), round(carbs, 1), "Open Food Facts", barcode or product.get("code"))
+    return Food(
+        full_name[:100], round(kcal, 1), round(protein, 1), round(fat, 1), round(carbs, 1),
+        "Open Food Facts", barcode or product.get("code"), package_grams=_package_grams(product),
+    )
 
 
 class FoodCatalog:
@@ -150,7 +198,7 @@ class FoodCatalog:
                         "action": "process",
                         "json": 1,
                         "page_size": 10,
-                        "fields": "product_name,product_name_ru,brands,code,nutriments",
+                        "fields": "product_name,product_name_ru,brands,code,nutriments,quantity,product_quantity,product_quantity_unit",
                     },
                 )
                 response.raise_for_status()
@@ -176,7 +224,7 @@ class FoodCatalog:
         try:
             response = await self._client.get(
                 f"{OFF_BASE}/api/v2/product/{code}.json",
-                params={"fields": "product_name,product_name_ru,brands,code,nutriments"},
+                params={"fields": "product_name,product_name_ru,brands,code,nutriments,quantity,product_quantity,product_quantity_unit"},
             )
             response.raise_for_status()
             data = response.json()
