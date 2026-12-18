@@ -13,6 +13,11 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(parsed.grams, 180)
         self.assertTrue(parsed.amount_was_given)
 
+    def test_plain_trailing_number_means_grams(self):
+        parsed = parse_food_request("гречка 80")
+        self.assertEqual(parsed.query, "гречка")
+        self.assertEqual(parsed.grams, 80)
+
     def test_parses_decimal_and_kilograms(self):
         self.assertEqual(parse_food_request("банан 1,5 кг").grams, 1500)
         self.assertEqual(parse_food_request("молоко 250 мл").grams, 250)
@@ -36,10 +41,12 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(local_search("банан")[0].default_grams, 120)
         self.assertEqual(local_search("яблоко")[0].default_grams, 180)
 
-    def test_local_search(self):
+    def test_local_search_offers_dry_and_cooked_buckwheat(self):
         foods = local_search("гречка")
-        self.assertTrue(foods)
-        self.assertEqual(foods[0].name, "Гречка, варёная")
+        names = {food.name for food in foods}
+        self.assertIn("Гречка, варёная", names)
+        self.assertIn("Гречка, сухая крупа", names)
+        self.assertEqual([food.name for food in local_search("гречка варёная")], ["Гречка, варёная"])
 
     def test_local_search_handles_russian_inflection(self):
         foods = local_search("гречки")

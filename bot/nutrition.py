@@ -38,6 +38,7 @@ _AMOUNT = re.compile(
     re.IGNORECASE,
 )
 _LEADING_COUNT = re.compile(r"^\s*(\d+)\s+(.+)$")
+_TRAILING_GRAMS = re.compile(r"^(.+?)\s+(\d+(?:[.,]\d+)?)\s*$")
 
 
 def parse_food_request(text: str) -> FoodRequest:
@@ -57,11 +58,17 @@ def parse_food_request(text: str) -> FoodRequest:
         query = (text[:match.start()] + " " + text[match.end():]).strip(" ,.-")
         given = True
     else:
-        count = _LEADING_COUNT.match(text)
-        if count:
-            pieces = float(count.group(1))
-            query = count.group(2).strip()
+        trailing_weight = _TRAILING_GRAMS.match(text)
+        if trailing_weight:
+            query = trailing_weight.group(1).strip()
+            grams = float(trailing_weight.group(2).replace(",", "."))
             given = True
+        else:
+            count = _LEADING_COUNT.match(text)
+            if count:
+                pieces = float(count.group(1))
+                query = count.group(2).strip()
+                given = True
     query = re.sub(r"\s+", " ", query).strip()
     return FoodRequest(query=query, grams=grams, amount_was_given=given, pieces=pieces)
 
@@ -97,6 +104,11 @@ def local_search(query: str) -> list[Food]:
     query_words = set(normalized.split())
     scored: list[tuple[int, Food]] = []
     for food, aliases in LOCAL_FOODS:
+        normalized_food = _normalize(food.name)
+        if ("варен" in normalized and ("сух" in normalized_food or "круп" in normalized_food)):
+            continue
+        if (("сух" in normalized or "круп" in normalized) and "варен" in normalized_food):
+            continue
         candidates = [food.name, *aliases]
         score = 0
         for alias in candidates:
@@ -115,6 +127,8 @@ def local_search(query: str) -> list[Food]:
                     and any(len(candidate) >= 5 and query_word[:5] == candidate[:5] for candidate in candidate_words)
                 }
                 score = max(score, len(common) * 10 + len(fuzzy) * 7)
+        if len(query_words) > 1 and score < 10:
+            continue
         if score:
             scored.append((score, food))
     scored.sort(key=lambda item: (-item[0], item[1].name))
