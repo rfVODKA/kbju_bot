@@ -1,0 +1,1 @@
+"""Telegram food diary bot."""
