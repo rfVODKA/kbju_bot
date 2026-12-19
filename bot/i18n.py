@@ -33,13 +33,18 @@ RU: dict[str, str] = {
         "/reset — удалить все записи еды, с подтверждением; /reset all — полный сброс дневника\n"
         "/card — красивая картинка-итог для сторис\n"
         "/chart — график калорий за 14 дней\n"
+        "/myfood add <название> <ккал> <б> <ж> <у> — свои продукты (на 100 г)\n"
+        "/kcal 350 — съел примерно на 350 ккал (без состава)\n"
+        "/trend банан — история продукта в дневнике\n"
+        "/move 2 2026-12-17 — перенести запись №2 на другую дату\n"
+        "/goalweight 72 [дата] — цель по весу и прогноз достижения\n"
         "/stats — неделя или месяц: среднее, график, стрик, вес, достижения 🏅\n"
         "/weight 75.5 — записать вес тела\n"
         "/water — +1 стакан; /water 5 — установить; /waterlimit 10 — своя норма\n"
         "/repeat — повторить вчерашний день\n"
         "/recipe save <название> — создать рецепт; /recipe <название> — съесть порцию\n"
         "/export — CSV для Excel · /import — вернуть CSV обратно\n"
-        "/backup — все данные в JSON-файле\n\n"
+        "/backup — все данные в JSON-файле · /backup auto on — присылать по воскресеньям\n\n"
         "<b>Настройки</b>\n"
         "/setup — рассчитать цель калорий по росту, весу и активности\n"
         "/target 2000 120 70 220 — цель вручную: ккал, белки, жиры, углеводы\n"
@@ -112,7 +117,7 @@ RU: dict[str, str] = {
     "error.setup_bad_height": "Рост — число от 100 до 250 см.",
     "error.setup_bad_weight": "Вес — число от 20 до 300 кг.",
     "error.rate_limit": "Слишком много запросов к каталогу — подожди минуту и повтори.",
-    "error.waterreminder_format": "Формат: /waterreminder 13:00 или /waterreminder off.",
+    "error.waterreminder_format": "Формат: /waterreminder 13:00 [16:00] или /waterreminder off.",
     "ok.reset_ask": "🗑 Что удалить?\n"
     "• «Все записи» — вся еда за всё время\n"
     "• «Полный сброс» — еда, вода, вес, рецепты, достижения и память продуктов\n\n"
@@ -141,6 +146,50 @@ RU: dict[str, str] = {
     "btn.menu_card": "🖼 Карточка · /card",
     "fmt.chart_title": "📈 Калории · {days} дней",
     "fmt.chart_target": "Цель {n}",
+    # --- custom foods
+    "ok.myfood_added": "✅ Мой продукт: {name} — {kcal} ккал/100 г (Б {protein} · Ж {fat} · У {carbs})",
+    "error.myfood_exists": "Такой продукт уже есть в твоём списке: {name}",
+    "ok.myfood_list": "🧾 Мои продукты:",
+    "ok.myfood_list_item": "• {name} — {kcal} ккал/100 г (Б {protein} · Ж {fat} · У {carbs})",
+    "ok.myfood_empty": "Пока нет своих продуктов. Добавь:\n/myfood add борщ 95 5 7 12 (значения на 100 г)",
+    "ok.myfood_deleted": "🗑 Удалил свой продукт: {name}",
+    "error.myfood_format": "Формат: /myfood add <название> <ккал> <б> <ж> <у> — значения на 100 г\n/myfood list · /myfood del <название>",
+    "error.myfood_not_found": "Не нашёл среди своих: {name}",
+    # --- quick calories / trend / move / goal weight
+    "ok.kcal_logged": "⚡ Записал примерно {kcal} ккал: {name}\n{status}",
+    "ok.kcal_default_name": "Калории (оценка)",
+    "error.kcal_format": "Формат: /kcal 350 [название]",
+    "fmt.trend_title": "📈 {name}: {count} записей",
+    "fmt.trend_avg": "Средняя порция: {grams} г · {kcal} ккал",
+    "fmt.trend_recent": "Последние:",
+    "fmt.trend_item": "• {date} — {grams} г · {kcal} ккал",
+    "error.trend_empty": "Нет записей по «{name}».",
+    "error.trend_usage": "Формат: /trend банан",
+    "ok.moved": "📅 Перенёс: {name} → {date}",
+    "error.move_format": "Формат: /move 2 2026-12-17 — перенести запись №2 на эту дату.",
+    "ok.goalweight_set": "⚖️ Цель по весу: {weight} кг{deadline}",
+    "ok.goalweight_cleared": "Цель по весу снята.",
+    "error.goalweight_format": "Формат: /goalweight 72 [2026-06-01] · /goalweight off",
+    "fmt.fc_loss": "📉 До цели {delta} кг · темп {pace} кг/нед · ≈ {date}",
+    "fmt.fc_gain": "📈 Цель +{delta} кг · темп {pace} кг/нед · ≈ {date}",
+    "fmt.fc_no_pace": "⚖️ До цели {delta} кг — взвешивайся чаще, чтобы я посчитал темп.",
+    "fmt.fc_ontrack": "✅ По плану успеваешь (к {plan})",
+    "fmt.fc_offtrack": "⚠️ По темпу достигнешь ~{date}, план был {plan}",
+    "fmt.fc_at_goal": "✅ Вес уже у цели ({weight} кг)",
+    # --- stats: meals, macro share, heatmap
+    "fmt.meal_breakdown": "🍽 По приёмам пищи (среднее за день с записями):",
+    "fmt.meal_line": "• {meal}: {kcal} ккал ({pct}%)",
+    "fmt.macro_share": "📊 Доли БЖУ от ккал: Б {bp}% · Ж {fp}% · У {cp}%",
+    "fmt.macro_per_kg": "Белок: {v} г/кг",
+    "fmt.heatmap": "📅 30 дней:",
+    "fmt.heatmap_legend": "🟩 в цели ±10% · 🟨 выше цели · 🟥 перебор · ⬜ нет данных",
+    # --- evening check-in personalization
+    "fmt.reminders_evening_progress": "🌙 Сегодня {kcal} из {target} ккал ({status}).\nИтог: /today",
+    "fmt.reminders_evening_logged": "🌙 Сегодня записано {kcal} ккал.\nИтог: /today",
+    # --- auto backup
+    "ok.backup_auto_on": "✅ Автобэкап включён: JSON буду присылать по воскресеньям.",
+    "ok.backup_auto_off": "Автобэкап выключен.",
+    "error.backup_auto_format": "Формат: /backup auto on|off",
     "inline.help_title": "Как пользоваться ботом",
     "inline.help_desc": "Напиши продукт и вес, например «банан 120 г»",
     "inline.help_body": "🍌 КБЖУ-бот: пиши продукты и вес — он посчитает калории за день. Начни с /start.",
@@ -341,13 +390,18 @@ EN: dict[str, str] = {
         "/reset — delete all food entries, with confirmation; /reset all — full diary reset\n"
         "/card — a pretty shareable day card\n"
         "/chart — 14-day calorie chart\n"
+        "/myfood add <name> <kcal> <p> <f> <c> — your own foods (per 100 g)\n"
+        "/kcal 350 — roughly 350 kcal without a breakdown\n"
+        "/trend banana — food history in the diary\n"
+        "/move 2 2026-12-17 — move entry #2 to another date\n"
+        "/goalweight 72 [date] — goal weight and ETA forecast\n"
         "/stats — week or month: average, chart, streak, weight, badges 🏅\n"
         "/weight 75.5 — log body weight\n"
         "/water — +1 glass; /water 5 — set; /waterlimit 10 — custom goal\n"
         "/repeat — repeat yesterday\n"
         "/recipe save <name> — create a recipe; /recipe <name> — eat a portion\n"
         "/export — CSV for Excel · /import — upload CSV back\n"
-        "/backup — all data as JSON\n\n"
+        "/backup — all data as JSON · /backup auto on — send it every Sunday\n\n"
         "<b>Settings</b>\n"
         "/setup — calculate your calorie goal from height, weight and activity\n"
         "/target 2000 120 70 220 — manual goal: kcal, protein, fat, carbs\n"
@@ -418,7 +472,7 @@ EN: dict[str, str] = {
     "error.setup_bad_height": "Height must be a number from 100 to 250 cm.",
     "error.setup_bad_weight": "Weight must be a number from 20 to 300 kg.",
     "error.rate_limit": "Too many catalog requests — wait a minute and try again.",
-    "error.waterreminder_format": "Format: /waterreminder 13:00 or /waterreminder off.",
+    "error.waterreminder_format": "Format: /waterreminder 13:00 [16:00] or /waterreminder off.",
     "ok.reset_ask": "🗑 What should I delete?\n"
     "• «All entries» — every food log, all time\n"
     "• «Full reset» — food, water, weight, recipes, badges and product memory\n\n"
@@ -447,6 +501,50 @@ EN: dict[str, str] = {
     "btn.menu_card": "🖼 Card · /card",
     "fmt.chart_title": "📈 Calories · {days} days",
     "fmt.chart_target": "Target {n}",
+    # --- custom foods
+    "ok.myfood_added": "✅ My food: {name} — {kcal} kcal/100 g (P {protein} · F {fat} · C {carbs})",
+    "error.myfood_exists": "Already in your list: {name}",
+    "ok.myfood_list": "🧾 My foods:",
+    "ok.myfood_list_item": "• {name} — {kcal} kcal/100 g (P {protein} · F {fat} · C {carbs})",
+    "ok.myfood_empty": "No custom foods yet. Add one:\n/myfood add stew 95 5 7 12 (values per 100 g)",
+    "ok.myfood_deleted": "🗑 Removed my food: {name}",
+    "error.myfood_format": "Format: /myfood add <name> <kcal> <p> <f> <c> — values per 100 g\n/myfood list · /myfood del <name>",
+    "error.myfood_not_found": "Not among your foods: {name}",
+    # --- quick calories / trend / move / goal weight
+    "ok.kcal_logged": "⚡ Logged roughly {kcal} kcal: {name}\n{status}",
+    "ok.kcal_default_name": "Calories (estimate)",
+    "error.kcal_format": "Format: /kcal 350 [name]",
+    "fmt.trend_title": "📈 {name}: {count} entries",
+    "fmt.trend_avg": "Average portion: {grams} g · {kcal} kcal",
+    "fmt.trend_recent": "Recent:",
+    "fmt.trend_item": "• {date} — {grams} g · {kcal} kcal",
+    "error.trend_empty": "No entries for «{name}».",
+    "error.trend_usage": "Format: /trend banana",
+    "ok.moved": "📅 Moved: {name} → {date}",
+    "error.move_format": "Format: /move 2 2026-12-17 — move entry #2 to that date.",
+    "ok.goalweight_set": "⚖️ Goal weight: {weight} kg{deadline}",
+    "ok.goalweight_cleared": "Goal weight cleared.",
+    "error.goalweight_format": "Format: /goalweight 72 [2026-06-01] · /goalweight off",
+    "fmt.fc_loss": "📉 {delta} kg to go · pace {pace} kg/wk · ≈ {date}",
+    "fmt.fc_gain": "📈 +{delta} kg to go · pace {pace} kg/wk · ≈ {date}",
+    "fmt.fc_no_pace": "⚖️ {delta} kg to go — weigh in more often so I can compute the pace.",
+    "fmt.fc_ontrack": "✅ On track (by {plan})",
+    "fmt.fc_offtrack": "⚠️ At this pace ~{date}, plan was {plan}",
+    "fmt.fc_at_goal": "✅ Weight is at the goal ({weight} kg)",
+    # --- stats: meals, macro share, heatmap
+    "fmt.meal_breakdown": "🍽 By meal (average per logged day):",
+    "fmt.meal_line": "• {meal}: {kcal} kcal ({pct}%)",
+    "fmt.macro_share": "📊 Macro calorie split: P {bp}% · F {fp}% · C {cp}%",
+    "fmt.macro_per_kg": "Protein: {v} g/kg",
+    "fmt.heatmap": "📅 30 days:",
+    "fmt.heatmap_legend": "🟩 within ±10% of goal · 🟨 above · 🟥 over · ⬜ no data",
+    # --- evening check-in personalization
+    "fmt.reminders_evening_progress": "🌙 Today {kcal} of {target} kcal ({status}).\nSummary: /today",
+    "fmt.reminders_evening_logged": "🌙 {kcal} kcal logged today.\nSummary: /today",
+    # --- auto backup
+    "ok.backup_auto_on": "✅ Auto-backup on: I'll send the JSON every Sunday.",
+    "ok.backup_auto_off": "Auto-backup off.",
+    "error.backup_auto_format": "Format: /backup auto on|off",
     "inline.help_title": "How to use the bot",
     "inline.help_desc": "Send a product and weight, e.g. «banana 100 g»",
     "inline.help_body": "🍌 KBJU bot: send foods and weight — it counts the day's calories. Start with /start.",

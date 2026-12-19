@@ -30,6 +30,7 @@ from .card import render_day_card
 from .chart import render_calorie_chart
 from .formatting import (
     MEAL_EMOJI,
+    MEAL_ORDER,
     fmt_num,
     macros_line,
     meal_title,
@@ -440,22 +441,31 @@ async def waterreminder_command(update: Update, context: ContextTypes.DEFAULT_TY
     user = storage.get_user(user_id)
     lang = _lang(user)
     if not context.args:
-        if user.get("water_reminder"):
-            lines = [t("ok.water_reminder_on", lang, time=user["water_reminder"])]
+        times = [value for value in (user.get("water_reminder"), user.get("water_reminder2")) if value]
+        if times:
+            lines = [t("ok.water_reminder_on", lang, time=", ".join(times))]
         else:
             lines = [t("ok.water_reminder_off", lang), t("fmt.water_reminder_hint", lang)]
         await update.effective_message.reply_text("\n".join(lines))
         return
-    value = context.args[0].lower()
-    if value in {"off", "выкл", "выключить"}:
-        storage.set_water_reminder(user_id, None)
+    if context.args[0].lower() in {"off", "выкл", "выключить"}:
+        storage.set_water_reminder(user_id, None, None)
         await update.effective_message.reply_text(t("ok.water_reminder_off", lang))
         return
-    if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
+    if len(context.args) > 2:
         await update.effective_message.reply_text(t("error.waterreminder_format", lang))
         return
-    storage.set_water_reminder(user_id, value)
-    await update.effective_message.reply_text(t("ok.water_reminder_on", lang, time=value))
+    times: list[str] = []
+    for raw in context.args:
+        value = raw.lower()
+        if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value) or value in times:
+            await update.effective_message.reply_text(t("error.waterreminder_format", lang))
+            return
+        times.append(value)
+    storage.set_water_reminder(user_id, times[0], times[1] if len(times) > 1 else None)
+    await update.effective_message.reply_text(
+        t("ok.water_reminder_on", lang, time=", ".join(times))
+    )
 
 
 async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -619,7 +629,71 @@ def _build_stats_text(storage: Storage, user_id: int, days: int = 7, lang: str |
         show_bars=days == 7,
         lang=lang,
     )
-    return text + "\n" + progress_line(storage, user_id, lang)
+    extra: list[str] = []
+    active_days = sum(1 for iso in dates if iso in daily) or 1
+
+    # Breakdown by meal: average kcal on days that meal appears + share of the window.
+    meals = storage.meal_totals(user_id, dates[0])
+    window_total = sum(value[0] for value in meals.values())
+    if meals and window_total > 0:
+        extra.append(t("fmt.meal_breakdown", lang))
+        for meal_key in MEAL_ORDER:
+            if meal_key in meals:
+                meal_kcal, meal_days = meals[meal_key]
+                extra.append(
+                    t(
+                        "fmt.meal_line",
+                        lang,
+                        meal=meal_title(meal_key, lang),
+                        kcal=fmt_num(round(meal_kcal / max(meal_days, 1))),
+                        pct=round(meal_kcal / window_total * 100),
+                    )
+                )
+
+    # Macro calorie split + protein per kg of body weight.
+    kcal_sum, protein_sum, fat_sum, carbs_sum = storage.macros_since(user_id, dates[0])
+    if kcal_sum > 0:
+        extra.append(
+            t(
+                "fmt.macro_share",
+                lang,
+                bp=round(protein_sum * 4 / kcal_sum * 100),
+                fp=round(fat_sum * 9 / kcal_sum * 100),
+                cp=round(carbs_sum * 4 / kcal_sum * 100),
+            )
+        )
+        latest_weight = storage.latest_weight(user_id)
+        if latest_weight:
+            per_kg = (protein_sum / active_days) / latest_weight[0]
+            if per_kg > 0:
+                extra.append(t("fmt.macro_per_kg", lang, v=fmt_num(round(per_kg, 1))))
+
+    # 30-day heatmap (month view only).
+    if days != 7:
+        target_kcal = user.get("target_kcal")
+        cells = []
+        for iso in dates:
+            if iso not in daily or daily[iso][0] <= 0:
+                cells.append("⬜")
+            elif not target_kcal:
+                cells.append("🟩")
+            else:
+                ratio = daily[iso][0] / target_kcal
+                cells.append("🟩" if 0.9 <= ratio <= 1.1 else ("🟥" if ratio > 1.1 else "🟨"))
+        extra.append(t("fmt.heatmap", lang))
+        for start in range(0, len(cells), 10):
+            extra.append("".join(cells[start : start + 10]))
+        extra.append(t("fmt.heatmap_legend", lang))
+
+    # Goal-weight ETA (feature from YAZIO/MyFitnessPal analogs).
+    forecast = _weight_forecast(storage, user_id, user, dates, daily, lang)
+    if forecast:
+        extra.append(forecast)
+
+    result = text
+    if extra:
+        result += "\n" + "\n".join(extra)
+    return result + "\n" + progress_line(storage, user_id, lang)
 
 
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -815,6 +889,18 @@ async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     user_id = _user_id(update)
     user = storage.get_user(user_id)
     lang = _lang(user)
+    args = [arg.lower() for arg in context.args]
+    if args and args[0] == "auto":
+        if len(args) >= 2 and args[1] in {"on", "вкл", "включить"}:
+            storage.set_auto_backup(user_id, True)
+            await update.effective_message.reply_text(t("ok.backup_auto_on", lang))
+            return
+        if len(args) >= 2 and args[1] in {"off", "выкл", "выключить"}:
+            storage.set_auto_backup(user_id, False)
+            await update.effective_message.reply_text(t("ok.backup_auto_off", lang))
+            return
+        await update.effective_message.reply_text(t("error.backup_auto_format", lang))
+        return
     payload = storage.dump_json(user_id).encode("utf-8")
     document = io.BytesIO(payload)
     document.name = f"kbju_backup_{storage.local_date(user_id)}.json"
@@ -916,6 +1002,286 @@ async def more_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     handler = dispatch.get(item)
     if handler:
         await handler(update, context)
+
+
+# ------------------------------- custom foods / kcal / trend / move / goal weight
+
+
+async def myfood_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/myfood add|list|del — user-declared foods with per-100 g macros (found first)."""
+    storage: Storage = context.application.bot_data["storage"]
+    user_id = _user_id(update)
+    user = storage.get_user(user_id)
+    lang = _lang(user)
+    args = context.args
+    if not args:
+        await update.effective_message.reply_text(t("error.myfood_format", lang))
+        return
+    sub = args[0].lower()
+    if sub in {"add", "добавить", "новый"}:
+        rest = args[1:]
+        if len(rest) < 5:
+            await update.effective_message.reply_text(t("error.myfood_format", lang))
+            return
+        try:
+            values = [float(value.replace(",", ".")) for value in rest[-4:]]
+            if any(value <= 0 or value > 900 for value in values):
+                raise ValueError
+        except ValueError:
+            await update.effective_message.reply_text(t("error.myfood_format", lang))
+            return
+        name = " ".join(rest[:-4]).strip()
+        if not name:
+            await update.effective_message.reply_text(t("error.myfood_format", lang))
+            return
+        if storage.find_custom_food(user_id, name) is not None:
+            await update.effective_message.reply_text(
+                t("error.myfood_exists", lang, name=html.escape(name)), parse_mode="HTML"
+            )
+            return
+        storage.save_custom_food(user_id, name, tuple(values))  # type: ignore[arg-type]
+        await update.effective_message.reply_text(
+            t(
+                "ok.myfood_added",
+                lang,
+                name=html.escape(name),
+                kcal=fmt_num(values[0]),
+                protein=fmt_num(values[1]),
+                fat=fmt_num(values[2]),
+                carbs=fmt_num(values[3]),
+            ),
+            parse_mode="HTML",
+        )
+        return
+    if sub in {"list", "список"}:
+        foods = storage.list_custom_foods(user_id)
+        if not foods:
+            await update.effective_message.reply_text(t("ok.myfood_empty", lang))
+            return
+        lines = [t("ok.myfood_list", lang)]
+        for food in foods:
+            lines.append(
+                t(
+                    "ok.myfood_list_item",
+                    lang,
+                    name=html.escape(food["name"]),
+                    kcal=fmt_num(food["kcal"]),
+                    protein=fmt_num(food["protein"]),
+                    fat=fmt_num(food["fat"]),
+                    carbs=fmt_num(food["carbs"]),
+                )
+            )
+        await update.effective_message.reply_text("\n".join(lines), parse_mode="HTML")
+        return
+    if sub in {"del", "delete", "удалить"}:
+        name = " ".join(args[1:]).strip()
+        if name and storage.delete_custom_food(user_id, name):
+            await update.effective_message.reply_text(t("ok.myfood_deleted", lang, name=html.escape(name)), parse_mode="HTML")
+        else:
+            await update.effective_message.reply_text(t("error.myfood_not_found", lang, name=html.escape(name)), parse_mode="HTML")
+        return
+    await update.effective_message.reply_text(t("error.myfood_format", lang))
+
+
+async def kcal_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/kcal 350 [name] — quick calorie-only entry (no macros known)."""
+    storage: Storage = context.application.bot_data["storage"]
+    user_id = _user_id(update)
+    user = storage.get_user(user_id)
+    lang = _lang(user)
+    if not context.args:
+        await update.effective_message.reply_text(t("error.kcal_format", lang))
+        return
+    try:
+        kcal = float(context.args[0].replace(",", "."))
+        if not 1 <= kcal <= 10000:
+            raise ValueError
+    except ValueError:
+        await update.effective_message.reply_text(t("error.kcal_format", lang))
+        return
+    name = " ".join(context.args[1:]).strip() or t("ok.kcal_default_name", lang)
+    entry = storage.add_entry(user_id, name, 100, (kcal, 0.0, 0.0, 0.0))
+    await update.effective_message.reply_text(
+        t(
+            "ok.kcal_logged",
+            lang,
+            kcal=fmt_num(kcal),
+            name=html.escape(entry.name),
+            status=_day_status(storage, user_id, lang, user),
+        ),
+        parse_mode="HTML",
+        reply_markup=_undo_keyboard(lang),
+    )
+
+
+async def trend_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/trend <продукт> — how often and how much you ate it."""
+    storage: Storage = context.application.bot_data["storage"]
+    user_id = _user_id(update)
+    user = storage.get_user(user_id)
+    lang = _lang(user)
+    if not context.args:
+        await update.effective_message.reply_text(t("error.trend_usage", lang))
+        return
+    query = " ".join(context.args).strip()
+    # Case-insensitive match done in Python: SQLite's lower() does not fold Cyrillic.
+    needle = Storage._norm(query)
+    with storage._connect() as db:  # noqa: SLF001 - targeted read query
+        candidates = db.execute(
+            "SELECT local_date, grams, kcal, name FROM food_logs WHERE user_id=? "
+            "ORDER BY local_date DESC, id DESC LIMIT 1000",
+            (user_id,),
+        ).fetchall()
+    rows = [row for row in candidates if needle and needle in Storage._norm(row["name"])]
+    if not rows:
+        await update.effective_message.reply_text(t("error.trend_empty", lang, name=html.escape(query)), parse_mode="HTML")
+        return
+    count = len(rows)
+    avg_grams = sum(row["grams"] for row in rows) / count
+    avg_kcal = sum(row["kcal"] for row in rows) / count
+    lines = [
+        t("fmt.trend_title", lang, name=html.escape(query), count=count),
+        t("fmt.trend_avg", lang, grams=fmt_num(round(avg_grams)), kcal=fmt_num(round(avg_kcal))),
+        t("fmt.trend_recent", lang),
+    ]
+    for row in rows[:5]:
+        lines.append(
+            t("fmt.trend_item", lang, date=row["local_date"], grams=fmt_num(row["grams"]), kcal=fmt_num(round(row["kcal"])))
+        )
+    await update.effective_message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+async def move_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/move <№> <дата> — перенести сегодняшнюю запись на другую дату."""
+    storage: Storage = context.application.bot_data["storage"]
+    user_id = _user_id(update)
+    user = storage.get_user(user_id)
+    lang = _lang(user)
+    if len(context.args) != 2 or not context.args[0].isdigit():
+        await update.effective_message.reply_text(t("error.move_format", lang))
+        return
+    today_date = date.fromisoformat(_local_date(user))
+    target = _parse_day_arg(context.args[1], today_date)
+    if target is None:
+        await update.effective_message.reply_text(t("error.date_format", lang))
+        return
+    if target > today_date:
+        await update.effective_message.reply_text(t("error.future_date", lang))
+        return
+    entries, _ = storage.today(user_id)
+    ordered = ordered_entries(entries)
+    index = int(context.args[0])
+    if not 1 <= index <= len(ordered):
+        await update.effective_message.reply_text(t("error.not_found_number", lang, index=index))
+        return
+    entry = ordered[index - 1]
+    storage.move_entry(user_id, entry.id, target.isoformat())
+    await update.effective_message.reply_text(
+        t("ok.moved", lang, name=html.escape(entry.name), date=target.isoformat()), parse_mode="HTML"
+    )
+
+
+def _weight_forecast(
+    storage: Storage,
+    user_id: int,
+    user: dict,
+    dates: list[str],
+    daily: dict[str, tuple[float, int]],
+    lang: str,
+) -> str:
+    """Goal-weight ETA: pace from real weigh-ins, fallback to eaten-vs-goal calories."""
+    target_weight = user.get("target_weight")
+    if not target_weight:
+        return ""
+    latest = storage.latest_weight(user_id)
+    if not latest:
+        return ""
+    current = latest[0]
+    delta = round(current - target_weight, 1)  # >0 — need to lose
+    if abs(delta) < 0.3:
+        return t("fmt.fc_at_goal", lang, weight=fmt_num(current))
+
+    pace: float | None = None  # kg per week, negative = losing
+    since = (date.fromisoformat(_local_date(user)) - timedelta(days=45)).isoformat()
+    points = sorted(storage.weight_range(user_id, since).items())
+    if len(points) >= 2:
+        span = (date.fromisoformat(points[-1][0]) - date.fromisoformat(points[0][0])).days
+        if span >= 6:
+            pace = (points[-1][1] - points[0][1]) / span * 7
+    if pace is None:
+        target_kcal = user.get("target_kcal")
+        active = [daily[iso][0] for iso in dates if iso in daily]
+        if target_kcal and active:
+            pace = (sum(active) / len(active) - target_kcal) * 7 / 7700.0
+    if pace is None or abs(pace) < 0.05:
+        return t("fmt.fc_no_pace", lang, delta=fmt_num(abs(delta)))
+
+    if delta > 0:
+        if pace >= 0:
+            return t("fmt.fc_no_pace", lang, delta=fmt_num(abs(delta)))
+        weeks = delta / (-pace)
+    else:
+        if pace <= 0:
+            return t("fmt.fc_no_pace", lang, delta=fmt_num(abs(delta)))
+        weeks = abs(delta) / pace
+    if weeks > 156:
+        return t("fmt.fc_no_pace", lang, delta=fmt_num(abs(delta)))
+    eta = date.fromisoformat(_local_date(user)) + timedelta(days=round(weeks * 7))
+    key = "fmt.fc_loss" if delta > 0 else "fmt.fc_gain"
+    line = t(key, lang, delta=fmt_num(abs(delta)), pace=fmt_num(round(abs(pace), 2)), date=eta.isoformat())
+    plan = user.get("target_weight_date")
+    if plan:
+        try:
+            plan_date = date.fromisoformat(plan)
+        except ValueError:
+            plan_date = None
+        if plan_date:
+            if eta <= plan_date:
+                line += "\n" + t("fmt.fc_ontrack", lang, plan=plan)
+            else:
+                line += "\n" + t("fmt.fc_offtrack", lang, date=eta.isoformat(), plan=plan)
+    return line
+
+
+async def goalweight_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/goalweight 72 [2026-06-01] — цель по весу + прогноз в /stats (как в аналогах)."""
+    storage: Storage = context.application.bot_data["storage"]
+    user_id = _user_id(update)
+    user = storage.get_user(user_id)
+    lang = _lang(user)
+    if not context.args:
+        if user.get("target_weight"):
+            deadline = f" · к {user['target_weight_date']}" if user.get("target_weight_date") else ""
+            await update.effective_message.reply_text(
+                t("ok.goalweight_set", lang, weight=fmt_num(user["target_weight"]), deadline=deadline)
+            )
+        else:
+            await update.effective_message.reply_text(t("error.goalweight_format", lang))
+        return
+    if context.args[0].lower() in {"off", "сброс", "убрать"}:
+        storage.set_goal_weight(user_id, None, None)
+        await update.effective_message.reply_text(t("ok.goalweight_cleared", lang))
+        return
+    try:
+        weight = float(context.args[0].replace(",", "."))
+        if not 20 <= weight <= 300:
+            raise ValueError
+    except ValueError:
+        await update.effective_message.reply_text(t("error.goalweight_format", lang))
+        return
+    when = None
+    if len(context.args) >= 2:
+        today_date = date.fromisoformat(_local_date(user))
+        parsed = _parse_day_arg(context.args[1], today_date)
+        if parsed is None:
+            await update.effective_message.reply_text(t("error.goalweight_format", lang))
+            return
+        when = parsed.isoformat()
+    storage.set_goal_weight(user_id, weight, when)
+    deadline = f" · к {when}" if when else ""
+    await update.effective_message.reply_text(
+        t("ok.goalweight_set", lang, weight=fmt_num(weight), deadline=deadline)
+    )
 
 
 # ------------------------------------------------------- repeat / export / import
@@ -1077,6 +1443,111 @@ def parse_import_csv(storage: Storage, user_id: int, text: str) -> tuple[int, li
     return imported, errors, skipped
 
 
+MFP_MEAL_MAP = {
+    "breakfast": "завтрак",
+    "lunch": "обед",
+    "dinner": "ужин",
+    "snack": "перекус",
+    "snacks": "перекус",
+    "завтрак": "завтрак",
+    "обед": "обед",
+    "ужин": "ужин",
+    "перекус": "перекус",
+}
+
+
+def _looks_like_mfp(text: str) -> bool:
+    lines = text.lstrip("﻿").splitlines()
+    if not lines:
+        return False
+    cells = {cell.strip().lower() for cell in re.split(r"[;,\t]", lines[0])}
+    return bool(cells & {"meal", "food", "brand", "quantity", "serving"})
+
+
+def parse_mfp_csv(storage: Storage, user_id: int, text: str) -> tuple[int, list[str], int]:
+    """Import a MyFitnessPal-style CSV (date, meal, food, calories, …)."""
+    clean = text.lstrip("﻿")
+    lines = clean.splitlines()
+    if not lines:
+        return 0, ["пустой файл"], 0
+    delimiter = ";" if lines[0].count(";") > lines[0].count(",") else ","
+    rows = list(csv.reader(io.StringIO(clean), delimiter=delimiter))
+    header = [cell.strip().lower() for cell in rows[0]]
+
+    def idx(*names: str) -> int | None:
+        for name in names:
+            if name in header:
+                return header.index(name)
+        return None
+
+    i_date = idx("date", "дата")
+    i_food = idx("food", "name", "продукт", "название")
+    i_kcal = idx("calories", "kcal", "калории")
+    if i_date is None or i_food is None or i_kcal is None:
+        return 0, ["нет колонок date/food/calories"], 0
+    i_meal = idx("meal", "приём пищи", "прием пищи")
+    i_protein = idx("protein", "белки", "белок")
+    i_fat = idx("fat", "жиры")
+    i_carbs = idx("carbohydrates", "carbs", "углеводы")
+    i_grams = idx("grams", "weight", "quantity", "масса", "грамм", "г")
+
+    tz_name = storage.get_user(user_id)["timezone"]
+    tz = ZoneInfo(tz_name)
+    imported = 0
+    skipped = 0
+    errors: list[str] = []
+
+    def number(column: int | None, row: list[str], default: float = 0.0) -> float:
+        if column is None or column >= len(row) or not row[column].strip():
+            return default
+        return float(row[column].replace(",", "."))
+
+    def amount(column: int | None, row: list[str], default: float) -> float:
+        """Grams may come as '150 g' / '150 г' in MFP exports."""
+        if column is None or column >= len(row) or not row[column].strip():
+            return default
+        match = re.search(r"\d+(?:[.,]\d+)?", row[column])
+        return float(match.group().replace(",", ".")) if match else default
+
+    for line_no, row in enumerate(rows[1:], start=2):
+        if not row or not any(cell.strip() for cell in row):
+            continue
+        try:
+            date_raw = row[i_date].strip()
+            try:
+                local_date = date.fromisoformat(date_raw)
+            except ValueError:
+                local_date = datetime.strptime(date_raw, "%m/%d/%Y").date()
+            name = row[i_food].strip()
+            if not name:
+                raise ValueError("пустое название")
+            kcal = number(i_kcal, row)
+            if kcal < 0:
+                raise ValueError("отрицательные калории")
+            grams = amount(i_grams, row, 100.0)
+            if grams <= 0:
+                grams = 100.0
+            nutrients = (
+                kcal,
+                number(i_protein, row),
+                number(i_fat, row),
+                number(i_carbs, row),
+            )
+            meal_value = row[i_meal].strip().lower() if i_meal is not None and i_meal < len(row) else ""
+            meal = MFP_MEAL_MAP.get(meal_value)
+            day = local_date.isoformat()
+            if storage.has_entry(user_id, day, name, grams):
+                skipped += 1
+                continue
+            moment = datetime(local_date.year, local_date.month, local_date.day, 12, 0, tzinfo=tz)
+            storage.import_entry(user_id, day, name, grams, nutrients, moment.isoformat(), meal=meal)
+            imported += 1
+        except Exception as exc:  # noqa: BLE001 - report the row, keep importing
+            if len(errors) < 5:
+                errors.append(f"строка {line_no}: {exc}")
+    return imported, errors, skipped
+
+
 async def import_csv(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
@@ -1090,7 +1561,10 @@ async def import_csv(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await update.effective_message.reply_text(t("error.download_failed", lang))
         return
     text = data.decode("utf-8-sig", errors="replace")
-    imported, errors, skipped = parse_import_csv(storage, user_id, text)
+    if _looks_like_mfp(text):
+        imported, errors, skipped = parse_mfp_csv(storage, user_id, text)
+    else:
+        imported, errors, skipped = parse_import_csv(storage, user_id, text)
     lines = [t("ok.import_done", lang, imported=imported)]
     if skipped:
         lines.append(t("ok.import_skipped", lang, skipped=skipped))
@@ -1512,6 +1986,32 @@ async def _handle_single_item(
             reply_markup=_undo_keyboard(lang),
         )
         return
+    # Own foods (/myfood) beat the catalog: exact match or a unique partial one.
+    custom = storage.find_custom_food(user_id, item.query)
+    if custom is None:
+        matches = storage.custom_food_matches(user_id, item.query)
+        if len(matches) == 1:
+            custom = matches[0]
+    if custom:
+        food = Food(custom["name"], custom["kcal"], custom["protein"], custom["fat"], custom["carbs"], "Мой")
+        grams = resolve_grams(item, food)
+        entry, nutrients, note = _log_food(storage, user_id, food, grams, meal=item.meal, lang=lang)
+        await update.effective_message.reply_text(
+            t(
+                "ok.log_remembered",
+                lang,
+                name=html.escape(entry.name),
+                grams=fmt_num(grams),
+                meal=_meal_label(entry, lang),
+                macros=macros_line(*nutrients, lang),
+                note=note,
+                status=_day_status(storage, user_id, lang, user),
+                badges=_achievements_note(storage, user_id, lang),
+            ),
+            parse_mode="HTML",
+            reply_markup=_undo_keyboard(lang),
+        )
+        return
     foods, approximate, throttled = await _find_candidates(context, item.query, user_id)
     if not foods:
         key = "error.rate_limit" if throttled else "error.food_not_found"
@@ -1539,9 +2039,13 @@ async def _handle_multiple_items(
         if recalled:
             food = Food(recalled["name"], recalled["kcal"], recalled["protein"], recalled["fat"], recalled["carbs"], "Запомнено")
         else:
-            scored = local_search_scored(item.query)
-            if scored and scored[0][0] >= 100:
-                food = scored[0][1]
+            custom = storage.find_custom_food(user_id, item.query)
+            if custom:
+                food = Food(custom["name"], custom["kcal"], custom["protein"], custom["fat"], custom["carbs"], "Мой")
+            else:
+                scored = local_search_scored(item.query)
+                if scored and scored[0][0] >= 100:
+                    food = scored[0][1]
         if food is None:
             ambiguous.append(item)
             continue

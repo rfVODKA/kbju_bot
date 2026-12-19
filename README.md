@@ -33,6 +33,13 @@ Telegram-бот для поиска продуктов по описанию и�
 - **Инлайн-режим** — `@ваш_бот банан 100` в любом чате покажет КБЖУ.
 - Быстрые кнопки: 📊 Итог дня · 💧 Вода · 🔥 Статистика · ✏️ Повторить вчера · ❓ Помощь · ⚙️ Ещё (меню команд: цель, график, сброс, язык, бэкап, экспорт, карточка).
 - **График калорий** (`/chart`) — PNG-столбики за 14 дней с линией цели.
+- **Свои продукты** (`/myfood add борщ 95 5 7 12`, значения на 100 г) ищутся раньше каталога; `/kcal 350 [название]` — быстрая запись калорий без состава; `/trend банан` — история, частота и среднее по продукту.
+- **Цель по весу** (`/goalweight 72 [2026-06-01]`) — прогноз достижения: темп кг/нед и дата в `/stats` (стиль YAZIO/MyFitnessPal).
+- В `/stats` дополнительно: разбивка по приёмам пищи (среднее за день и доля %), доли БЖУ от ккал и белок г/кг, heatmap за 30 дней (🟩🟨🟥⬜).
+- **Перенос записей** (`/move 2 2026-12-17`), персональный вечерний чек-ин («Сегодня 1200 из 2000 ккал»), до двух напоминаний о воде (`/waterreminder 13:00 16:00`).
+- **Импорт MyFitnessPal** — `/import` принимает и CSV в формате MyFitnessPal (колонки date/meal/food/calories), и собственный формат экспорта.
+- **Автобэкап** (`/backup auto on`) — JSON каждое воскресенье вечером, один файл на неделю; `/backup auto off` — выключить.
+- **Webhook-режим** для Docker/VPS — переменная `TELEGRAM_WEBHOOK_URL` (см. раздел Docker).
 - Под итогом дня — кнопки 🔁 последних и 🍽 самых частых продуктов (один тап = запись), под сообщением о записи — **↩️ Отменить** (одной записи) или **↩️ Отменить всё** (пачкой).
 - Цели (`/target`), вечернее напоминание (`/reminder`), часовой пояс (`/timezone`). Данные — локально в SQLite.
 - Поиск к каталогу Open Food Facts ограничен 8 запросами в минуту на пользователя (локальный справочник и запомненные продукты работают без лимита).
@@ -67,14 +74,19 @@ python -m bot
 - `/reset` — быстро удалить все записи еды (с подтверждением одной кнопкой); `/reset all` — полный сброс дневника: еда, вода, вес, рецепты, достижения и память продуктов. Профиль, цели и настройки сохраняются. То же по тексту «сброс» / «очистить».
 - `/card` — PNG-карточка дня для сторис.
 - `/chart` — PNG-график калорий за 14 дней с линией цели (или текстом «график»).
-- `/stats [7|30|month]` — неделя или месяц: среднее, «к прошлому периоду», график, стрик, вес, вода, достижения 🏅.
+- `/stats [7|30|month]` — неделя или месяц: среднее, «к прошлому периоду», график, стрик, вес, вода, достижения 🏅; за 30 дней — разбивка по приёмам пищи, доли БЖУ, белок г/кг, heatmap и прогноз веса.
 - `/weight 75.5` — записать вес тела (в `/stats` — динамика и спарклайн за месяц).
+- `/goalweight 72 [2026-06-01]` — цель по весу и ETA-прогноз в `/stats`; `/goalweight off` — снять.
 - `/water` — +1 стакан; `/water 5` — установить; `/water сброс`; `/waterlimit 10` — своя норма.
-- `/waterreminder 13:00` — дневное напоминание выпить воды; `/waterreminder off` — выключить.
+- `/waterreminder 13:00 [16:00]` — до двух дневных напоминаний выпить воды; `/waterreminder off` — выключить.
+- `/myfood add <название> <ккал> <б> <ж> <у>` — свои продукты (на 100 г, ищутся раньше каталога); `/myfood list`, `/myfood del <название>`.
+- `/kcal 350 [название]` — быстрая запись калорий без состава.
+- `/trend <продукт>` — история: сколько раз ели, среднее, последние записи.
+- `/move 2 2026-12-17` — перенести запись №2 на другую дату.
 - `/repeat` — повторить вчерашний день (подтверждение одной кнопкой).
 - `/recipe save <название>` — создать рецепт; `/recipe <название> [N]` — съесть; `/recipe список`, `/recipe delete`.
-- `/export` — CSV для Excel · `/import` — приложить CSV обратно (принимает файлы в формате экспорта).
-- `/backup` — все данные в JSON-файле.
+- `/export` — CSV для Excel · `/import` — приложить CSV обратно (формат экспорта или CSV MyFitnessPal: date, meal, food, calories…).
+- `/backup` — все данные в JSON-файле · `/backup auto on|off` — авто-бэкап JSON каждое воскресенье вечером.
 - `/report on|off` — еженедельный отчёт по воскресеньям в 20:00.
 - `/target 2000 120 70 220` — цель: ккал, белки, жиры, углеводы.
 - `/reminder 21:00` — вечернее напоминание; `/reminder off` — выключить.
@@ -107,6 +119,16 @@ docker run -d --env-file .env -v kbju-data:/app/data kbju-bot
 
 База хранится в томе `/app/data` — между перезапусками данные сохраняются.
 
+По умолчанию бот работает через long polling — публичный URL не нужен. Для VPS/Docker можно включить webhook-режим:
+
+```bash
+docker run -d --env-file .env \
+  -e TELEGRAM_WEBHOOK_URL=https://bot.example.com:8443/hooks/secret \
+  -p 8443:8443 -v kbju-data:/app/data kbju-bot
+```
+
+`TELEGRAM_WEBHOOK_URL` — публичный http(s)-URL; путь после домена становится путём хука (придумайте секретный). Бот слушает `0.0.0.0` на порту из URL (по умолчанию 8443, переопределяется `TELEGRAM_WEBHOOK_PORT`) — поставьте перед ним TLS-прокси (nginx/caddy), который терминает HTTPS. Без `TELEGRAM_WEBHOOK_URL` работает обычный polling.
+
 ## CI
 
 На каждый push и PR в GitHub Actions (`/.github/workflows/ci.yml`) прогоняются все тесты и проверка компиляции.
@@ -125,6 +147,6 @@ python -m unittest discover -s tests -v
 
 A Telegram bot for logging food and tracking daily calories and macros (protein/fat/carbs). It searches products by description or barcode (Open Food Facts plus a built-in local catalog that works offline), supports portions in words, meal tagging, water tracking, body weight, recipes, CSV export/import, and PNG day cards.
 
-Key commands: `/today` (day summary with macro bars), `/setup` (Mifflin-St Jeor calorie goal wizard), `/day [date]` and `/add <date> <food>` for back-dated entries, `/stats [7|30]` (average, comparison with the previous period, chart or sparkline, streak, weight, badges), `/water`, `/waterreminder 13:00`, `/weight`, `/recipe`, `/card`, `/export`, `/backup`, `/lang en`.
+Key commands: `/today` (day summary with macro bars), `/setup` (Mifflin-St Jeor calorie goal wizard), `/day [date]` and `/add <date> <food>` for back-dated entries, `/stats [7|30]` (average, comparison with the previous period, chart or sparkline, streak, weight, badges; 30-day view adds meal breakdown, macro shares, protein g/kg, calorie heatmap and a goal-weight forecast), `/goalweight 72 [date]`, `/myfood`, `/kcal 350 [name]`, `/trend <food>`, `/move`, `/water`, `/waterreminder 13:00 [16:00]`, `/weight`, `/recipe`, `/card`, `/export`, `/import` (own CSV or MyFitnessPal export), `/backup` and `/backup auto on` (weekly JSON auto-backup), `/lang en`.
 
 The interface, reports and reminder messages are available in English via `/lang en` (see `bot/i18n.py`). CI runs the full test suite and a compile check on every push and pull request. Food data is approximate and is not a medical tool.

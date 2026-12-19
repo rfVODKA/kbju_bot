@@ -5,6 +5,7 @@ import logging
 import os
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
@@ -20,6 +21,7 @@ from telegram.ext import (
     filters,
 )
 
+from .formatting import fmt_num
 from .handlers import (
     _build_stats_text,
     add_command,
@@ -35,11 +37,15 @@ from .handlers import (
     export_command,
     find_food,
     frequent_command,
+    goalweight_command,
     help_command,
     import_csv,
     inline_search,
+    kcal_command,
     lang_command,
     more_menu,
+    move_command,
+    myfood_command,
     photo_barcode,
     quick_water,
     recipe_apply,
@@ -59,6 +65,7 @@ from .handlers import (
     start,
     stats_command,
     stats_view,
+    trend_command,
     undo,
     undo_batch,
     undo_last,
@@ -78,38 +85,74 @@ REMINDER_POLL_SECONDS = 30
 
 
 async def reminder_tick(application: Application, now: datetime | None = None) -> None:
-    """One background pass: evening check-ins, water reminders, weekly report.
+    """One background pass: evening check-ins, water reminders, auto-backup, weekly report.
 
     Split out of reminder_loop so tests can drive it with a fixed `now`.
     """
     storage: Storage = application.bot_data["storage"]
     now = now or datetime.now(UTC)
 
+    # Evening check-in: personalized progress when a calorie target is set.
     for user in storage.users_due_for_reminder(now):
         lang = lang_of(user)
-        day = now.astimezone(ZoneInfo(user["timezone"])).date().isoformat()
+        local_now = now.astimezone(ZoneInfo(user["timezone"]))
+        day = local_now.date().isoformat()
+        target = user.get("target_kcal")
+        if target:
+            day_totals = storage.daily_totals(user["user_id"], day)
+            eaten = round(day_totals.get(day, (0.0, 0))[0])
+            if eaten > target:
+                status = t("fmt.over", lang, n=fmt_num(eaten - target))
+            else:
+                status = t("fmt.remaining", lang, n=fmt_num(target - eaten))
+            text = t(
+                "fmt.reminders_evening_progress",
+                lang,
+                kcal=fmt_num(eaten),
+                target=fmt_num(target),
+                status=status,
+            )
+        else:
+            text = t("fmt.reminders_evening", lang)
         try:
             await application.bot.send_message(
                 chat_id=user["user_id"],
-                text=t("fmt.reminders_evening", lang),
+                text=text,
             )
         except TelegramError as exc:
             logger.info("Could not send reminder to %s: %s", user["user_id"], exc)
         finally:
             storage.mark_reminder_sent(user["user_id"], day)
 
+    # Water reminders: up to two slots a day, each marked with its own stamp.
     for user in storage.users_due_for_water_reminder(now):
         lang = lang_of(user)
-        day = now.astimezone(ZoneInfo(user["timezone"])).date().isoformat()
+        local_now = now.astimezone(ZoneInfo(user["timezone"]))
+        stamp = f"{local_now.date().isoformat()} {local_now.strftime('%H:%M')}"
         try:
             await application.bot.send_message(
                 chat_id=user["user_id"],
                 text=t("fmt.reminders_water", lang),
             )
         except TelegramError as exc:
-            logger.info("Could not send water reminder to %s: %s", user["user_id"], exc)
+            logger.info("Could not send reminder to %s: %s", user["user_id"], exc)
         finally:
-            storage.mark_water_reminder_sent(user["user_id"], day)
+            storage.mark_water_reminder_sent(user["user_id"], stamp)
+
+    # Auto-backup: Sundays 21:00–22:00 local, one JSON per ISO week (/backup auto on).
+    for user in storage.users_due_for_backup(now):
+        lang = lang_of(user)
+        try:
+            payload = storage.dump_json(user["user_id"]).encode("utf-8")
+            await application.bot.send_document(
+                chat_id=user["user_id"],
+                document=payload,
+                filename=f"kbju_backup_{user['week_key']}.json",
+            )
+        except TelegramError as exc:
+            logger.info("Could not send auto-backup to %s: %s", user["user_id"], exc)
+        finally:
+            storage.mark_auto_backup_sent(user["user_id"], user["week_key"])
 
     # Weekly report: Sunday evening, once per ISO week, opt-out via /report off.
     for candidate in storage.weekly_report_candidates(now):
@@ -167,6 +210,23 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.effective_message.reply_text("Что-то пошло не так. Попробуй ещё раз чуть позже.")
 
 
+def resolve_webhook(webhook_url: str, port_env: str | None = None) -> tuple[int, str, str] | None:
+    """Parse `TELEGRAM_WEBHOOK_URL` → (listen_port, url_path, full_url).
+
+    Returns None for an empty value (long polling). The URL must be http(s),
+    e.g. `https://bot.example.com:8443/hooks/secret`; without an explicit port
+    the bot listens on 8443 (put a TLS-terminating proxy in front of it).
+    """
+    url = webhook_url.strip().rstrip("/")
+    if not url:
+        return None
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"Некорректный TELEGRAM_WEBHOOK_URL: {webhook_url}")
+    port = int(port_env) if port_env else (parsed.port or 8443)
+    return port, parsed.path.lstrip("/"), url
+
+
 def main() -> None:
     load_dotenv()
     token = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -207,6 +267,11 @@ def main() -> None:
     application.add_handler(CommandHandler("lang", lang_command))
     application.add_handler(CommandHandler("reset", reset_command))
     application.add_handler(CommandHandler("chart", chart_command))
+    application.add_handler(CommandHandler("myfood", myfood_command))
+    application.add_handler(CommandHandler("kcal", kcal_command))
+    application.add_handler(CommandHandler("trend", trend_command))
+    application.add_handler(CommandHandler("move", move_command))
+    application.add_handler(CommandHandler("goalweight", goalweight_command))
     application.add_handler(CallbackQueryHandler(reset_confirm, pattern=r"^reset:"))
     application.add_handler(CallbackQueryHandler(undo_last, pattern=r"^undo:"))
     application.add_handler(CallbackQueryHandler(undo_batch, pattern=r"^undob:"))
@@ -224,7 +289,22 @@ def main() -> None:
     application.add_handler(MessageHandler(filters.Document.FileExtension("csv"), import_csv))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, find_food))
     application.add_error_handler(on_error)
-    application.run_polling(allowed_updates=Update.ALL_TYPES)
+    webhook = resolve_webhook(
+        os.getenv("TELEGRAM_WEBHOOK_URL", ""),
+        os.getenv("TELEGRAM_WEBHOOK_PORT"),
+    )
+    if webhook:
+        # Webhook mode for Docker/VPS behind a TLS proxy; empty URL → long polling.
+        port, url_path, full_url = webhook
+        application.run_webhook(
+            listen="0.0.0.0",
+            port=port,
+            url_path=url_path or None,
+            webhook_url=full_url,
+            allowed_updates=Update.ALL_TYPES,
+        )
+    else:
+        application.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":

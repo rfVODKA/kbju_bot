@@ -11,7 +11,7 @@ from telegram.error import TelegramError
 from test_handlers import HandlerTestCase
 
 from bot import handlers
-from bot.__main__ import reminder_tick
+from bot.__main__ import reminder_tick, resolve_webhook
 from bot.achievements import ALL
 from bot.card import render_day_card
 from bot.i18n import ACHIEVEMENT_DESCS, ACHIEVEMENT_TITLES, EN, RU, t
@@ -282,6 +282,29 @@ class WaterReminderCommandTests(HandlerTestCase):
         await handlers.waterreminder_command(update, self.context(args=["25:99"]))
         self.assertIn("/waterreminder 13:00", update.effective_message.texts[0])
         self.assertIsNone(self.storage.get_user(self.uid)["water_reminder"])
+
+    async def test_two_times(self):
+        update = self.update()
+        await handlers.waterreminder_command(update, self.context(args=["13:00", "16:00"]))
+        user = self.storage.get_user(self.uid)
+        self.assertEqual(user["water_reminder"], "13:00")
+        self.assertEqual(user["water_reminder2"], "16:00")
+        self.assertIn("13:00, 16:00", update.effective_message.texts[0])
+
+        update = self.update()
+        await handlers.waterreminder_command(update, self.context())
+        self.assertIn("16:00", update.effective_message.texts[0])
+
+        update = self.update()
+        await handlers.waterreminder_command(update, self.context(args=["13:00", "25:99"]))
+        # Rejected before any write: both earlier times stay intact.
+        self.assertEqual(self.storage.get_user(self.uid)["water_reminder2"], "16:00")
+
+        update = self.update()
+        await handlers.waterreminder_command(update, self.context(args=["off"]))
+        user = self.storage.get_user(self.uid)
+        self.assertIsNone(user["water_reminder"])
+        self.assertIsNone(user["water_reminder2"])
 
 
 class StatsPeriodTests(HandlerTestCase):
@@ -583,6 +606,239 @@ class MoreMenuTests(HandlerTestCase):
         self.assertIn("закрыто", callback.edited[0][0])
 
 
+class MyFoodAndQuickLogTests(HandlerTestCase):
+    async def test_add_list_del(self):
+        update = self.update()
+        await handlers.myfood_command(
+            update, self.context(args=["add", "Мой", "борщ", "100", "2", "3", "10"])
+        )
+        self.assertIn("Мой борщ", update.effective_message.texts[0])
+        custom = self.storage.find_custom_food(self.uid, "Мой борщ")
+        self.assertEqual(custom["kcal"], 100.0)
+
+        update = self.update()
+        await handlers.myfood_command(update, self.context(args=["list"]))
+        self.assertIn("Мой борщ", update.effective_message.texts[0])
+
+        # Duplicate name is rejected.
+        update = self.update()
+        await handlers.myfood_command(
+            update, self.context(args=["add", "Мой", "борщ", "90", "1", "1", "5"])
+        )
+        self.assertIn("уже есть", update.effective_message.texts[0])
+
+        # Bad values are rejected.
+        update = self.update()
+        await handlers.myfood_command(update, self.context(args=["add", "X", "abc", "1", "1", "1"]))
+        self.assertIn("/myfood add", update.effective_message.texts[0])
+
+        update = self.update()
+        await handlers.myfood_command(update, self.context(args=["del", "Мой", "борщ"]))
+        self.assertIsNone(self.storage.find_custom_food(self.uid, "Мой борщ"))
+
+        update = self.update()
+        await handlers.myfood_command(update, self.context(args=["list"]))
+        self.assertIn("Пока нет своих продуктов", update.effective_message.texts[0])
+
+    async def test_custom_food_beats_catalog(self):
+        self.storage.save_custom_food(self.uid, "Супер йогурт", (100.0, 10.0, 1.0, 5.0))
+        update = self.update("Супер йогурт 150 г")
+        await handlers.find_food(update, self.context())
+        entries = self.storage.entries_for_date(self.uid, self.storage.local_date(self.uid))
+        self.assertEqual(entries[0].name, "Супер йогурт")
+        self.assertEqual(entries[0].grams, 150)
+        self.assertIn("Супер йогурт", update.effective_message.last[1])
+
+    async def test_kcal_quick_save(self):
+        update = self.update()
+        await handlers.kcal_command(update, self.context(args=["350"]))
+        self.assertIn("350", update.effective_message.texts[0])
+        entries = self.storage.entries_for_date(self.uid, self.storage.local_date(self.uid))
+        self.assertTrue(entries[0].name.startswith("Калории"))
+        self.assertEqual(entries[0].kcal, 350.0)
+
+        update = self.update()
+        await handlers.kcal_command(update, self.context(args=["350", "Булка"]))
+        entries = self.storage.entries_for_date(self.uid, self.storage.local_date(self.uid))
+        self.assertEqual(entries[-1].name, "Булка")
+
+        update = self.update()
+        await handlers.kcal_command(update, self.context(args=["abc"]))
+        self.assertIn("350", update.effective_message.texts[0])
+
+    async def test_trend_history(self):
+        today = self.storage.local_date(self.uid)
+        yesterday = (date.fromisoformat(today) - timedelta(days=1)).isoformat()
+        self.storage.add_entry(self.uid, "Кофе", 200, (200.0, 0.0, 0.0, 0.0))
+        self.storage.add_entry(self.uid, "Кофе", 150, (150.0, 0.0, 0.0, 0.0), local_date=yesterday)
+
+        update = self.update()
+        await handlers.trend_command(update, self.context(args=["Кофе"]))
+        text = update.effective_message.texts[0]
+        self.assertIn("Кофе", text)
+        self.assertIn(today, text)
+        self.assertIn(yesterday, text)
+        self.assertIn("2 записей", text)
+
+        update = self.update()
+        await handlers.trend_command(update, self.context(args=["Несуществующее"]))
+        self.assertIn("Нет записей по", update.effective_message.texts[0])
+
+    async def test_move_entry(self):
+        self.storage.add_entry(self.uid, "Пирог", 100, (300.0, 0.0, 0.0, 0.0))
+        yesterday = (date.today() - timedelta(days=1)).isoformat()
+        update = self.update()
+        await handlers.move_command(update, self.context(args=["1", yesterday]))
+        self.assertIn(yesterday, update.effective_message.texts[0])
+        moved = self.storage.entries_for_date(self.uid, yesterday)
+        self.assertEqual([entry.name for entry in moved], ["Пирог"])
+        self.assertEqual(self.storage.entries_for_date(self.uid, self.storage.local_date(self.uid)), [])
+
+        # Wrong position number.
+        update = self.update()
+        self.storage.add_entry(self.uid, "Ещё", 50, (50.0, 0.0, 0.0, 0.0))
+        await handlers.move_command(update, self.context(args=["9", yesterday]))
+        self.assertIn("Нет записи с номером", update.effective_message.texts[0])
+
+        # Malformed arguments.
+        update = self.update()
+        await handlers.move_command(update, self.context(args=["abc", yesterday]))
+        self.assertIn("/move", update.effective_message.texts[0])
+
+        # No moving to the future.
+        update = self.update()
+        tomorrow = (date.today() + timedelta(days=1)).isoformat()
+        await handlers.move_command(update, self.context(args=["1", tomorrow]))
+        self.assertIn("будущее", update.effective_message.texts[0])
+
+
+class GoalWeightAndForecastTests(HandlerTestCase):
+    async def test_set_date_and_off(self):
+        self.storage.set_weight(self.uid, 80.0)
+        update = self.update()
+        await handlers.goalweight_command(update, self.context(args=["72"]))
+        user = self.storage.get_user(self.uid)
+        self.assertEqual(user["target_weight"], 72.0)
+        self.assertIsNone(user["target_weight_date"])
+        self.assertIn("72", update.effective_message.texts[0])
+
+        update = self.update()
+        await handlers.goalweight_command(update, self.context(args=["72", "2026-06-01"]))
+        self.assertEqual(self.storage.get_user(self.uid)["target_weight_date"], "2026-06-01")
+
+        update = self.update()
+        await handlers.goalweight_command(update, self.context(args=["off"]))
+        self.assertIsNone(self.storage.get_user(self.uid)["target_weight"])
+        self.assertIn("снята", update.effective_message.texts[0])
+
+        update = self.update()
+        await handlers.goalweight_command(update, self.context(args=["abc"]))
+        self.assertIn("/goalweight 72", update.effective_message.texts[0])
+
+    async def test_stats_include_forecast_and_sections(self):
+        self.storage.ensure_user(self.uid)
+        self.storage.set_targets(self.uid, 2000, 140, 55, 250)
+        self.storage.add_entry(self.uid, "Овсянка", 100, (300.0, 10.0, 5.0, 40.0))
+        past = (date.today() - timedelta(days=15)).isoformat()
+        self.storage.add_entry(self.uid, "Салат", 150, (150.0, 5.0, 8.0, 12.0), local_date=past)
+        self.storage.set_weight(self.uid, 80.0)
+        await handlers.goalweight_command(self.update(), self.context(args=["72"]))
+
+        update = self.update()
+        await handlers.stats_command(update, self.context(args=["month"]))
+        text = update.effective_message.texts[0]
+        self.assertIn("приёмам пищи", text)         # meal breakdown
+        self.assertIn("Доли БЖУ", text)             # macro calorie split
+        self.assertIn("г/кг", text)                 # protein per kg
+        self.assertIn("кг/нед", text)               # ETA forecast pace
+        self.assertIn("2027", text)                 # projected date
+        self.assertIn("🟨", text)                   # heatmap: under target
+        self.assertIn("⬜", text)                   # days without entries
+        self.assertIn("в цели ±10%", text)          # heatmap legend
+
+
+class BackupAutoAndMfpTests(HandlerTestCase):
+    async def test_backup_auto_toggle(self):
+        update = self.update()
+        await handlers.backup_command(update, self.context(args=["auto", "on"]))
+        self.assertTrue(self.storage.get_user(self.uid)["auto_backup"])
+        self.assertIn("Автобэкап включён", update.effective_message.texts[0])
+
+        update = self.update()
+        await handlers.backup_command(update, self.context(args=["auto"]))
+        self.assertIn("/backup auto on", update.effective_message.texts[0])
+
+        update = self.update()
+        await handlers.backup_command(update, self.context(args=["auto", "off"]))
+        self.assertFalse(self.storage.get_user(self.uid)["auto_backup"])
+
+    async def test_mfp_csv_import(self):
+        text = (
+            "Date,Meal,Food,Brand,Quantity,Calories,Protein,Fat,Carbohydrates\r\n"
+            "12/17/2026,Breakfast,Oatmeal,Quaker,100 g,350,10,5,60\r\n"
+            "12/17/2026,Dinner,Salmon,,150 g,310,34,18,0\r\n"
+            "12/17/2026,Snack,Chocolate,,30 g,160,2,10,15\r\n"
+        )
+        self.assertTrue(handlers._looks_like_mfp(text))
+        imported, errors, skipped = handlers.parse_mfp_csv(self.storage, self.uid, text)
+        self.assertEqual(imported, 3)
+        self.assertEqual(errors, [])
+        entries = {entry.name: entry for entry in self.storage.entries_for_date(self.uid, "2026-12-17")}
+        self.assertEqual(entries["Oatmeal"].meal, "завтрак")
+        self.assertEqual(entries["Salmon"].meal, "ужин")
+        self.assertEqual(entries["Chocolate"].meal, "перекус")
+        self.assertEqual(entries["Oatmeal"].kcal, 350.0)
+        self.assertEqual(entries["Salmon"].grams, 150)
+
+        # Re-import skips duplicates.
+        imported, _errors, skipped = handlers.parse_mfp_csv(self.storage, self.uid, text)
+        self.assertEqual(imported, 0)
+        self.assertEqual(skipped, 3)
+
+    async def test_own_format_still_works(self):
+        # Bot's own export: semicolon-separated, date[;time];name;grams;kcal;p;f;c
+        text = "дата;время;продукт;грамм;ккал;б;ж;у\n2026-12-17;12:00;Борщ;250;180;8;10;15\n"
+        self.assertFalse(handlers._looks_like_mfp(text))
+        imported, _errors, skipped = handlers.parse_import_csv(self.storage, self.uid, text)
+        self.assertEqual((imported, skipped), (1, 0))
+        self.assertEqual(self.storage.entries_for_date(self.uid, "2026-12-17")[0].name, "Борщ")
+
+
+class HelpListsNewCommandsTests(HandlerTestCase):
+    async def test_help_mentions_new_commands(self):
+        update = self.update()
+        await handlers.help_command(update, self.context())
+        text = update.effective_message.texts[0]
+        for command in ("/myfood", "/kcal", "/trend", "/move", "/goalweight", "auto"):
+            self.assertIn(command, text)
+
+
+class WebhookConfigTests(unittest.TestCase):
+    def test_empty_url_means_polling(self):
+        self.assertIsNone(resolve_webhook(""))
+        self.assertIsNone(resolve_webhook("   "))
+
+    def test_full_url_parses_path_and_port(self):
+        port, path, url = resolve_webhook("https://bot.example.com:9443/hooks/secret")
+        self.assertEqual(port, 9443)
+        self.assertEqual(path, "hooks/secret")
+        self.assertEqual(url, "https://bot.example.com:9443/hooks/secret")
+
+    def test_default_port_and_root_path(self):
+        port, path, url = resolve_webhook("https://bot.example.com/")
+        self.assertEqual(port, 8443)
+        self.assertEqual(path, "")
+        self.assertEqual(url, "https://bot.example.com")
+
+    def test_env_port_overrides_url_port(self):
+        port, _path, _url = resolve_webhook("https://bot.example.com:8443/hook", "9000")
+        self.assertEqual(port, 9000)
+
+    def test_invalid_url_rejected(self):
+        with self.assertRaises(ValueError):
+            resolve_webhook("not-a-url")
+
+
 class I18nParityTests(unittest.TestCase):
     def test_ru_en_key_sets_match(self):
         self.assertEqual(set(RU), set(EN))
@@ -620,12 +876,18 @@ class CardLangTests(unittest.TestCase):
 class FakeBackgroundBot:
     def __init__(self, fail: bool = False):
         self.sent: list[tuple[int, str]] = []
+        self.documents: list[tuple[int, str]] = []
         self.fail = fail
 
     async def send_message(self, chat_id, text, parse_mode=None):
         if self.fail:
             raise TelegramError("boom")
         self.sent.append((chat_id, text))
+
+    async def send_document(self, chat_id, document, filename=None):
+        if self.fail:
+            raise TelegramError("boom")
+        self.documents.append((chat_id, filename))
 
 
 class BackgroundReminderTests(unittest.IsolatedAsyncioTestCase):
@@ -663,7 +925,7 @@ class BackgroundReminderTests(unittest.IsolatedAsyncioTestCase):
         await reminder_tick(self.app, now)
         self.assertEqual(len(self.app.bot.sent), 1)
         self.assertIn("стакан воды", self.app.bot.sent[0][1])
-        self.assertEqual(self.storage.get_user(1)["water_reminder_sent_date"], "2026-12-18")
+        self.assertEqual(self.storage.get_user(1)["water_reminder_sent_date"], "2026-12-18 13:00")
         await reminder_tick(self.app, now)
         self.assertEqual(len(self.app.bot.sent), 1)
 
@@ -678,6 +940,43 @@ class BackgroundReminderTests(unittest.IsolatedAsyncioTestCase):
         # Monday: nothing.
         await reminder_tick(self.app, datetime(2026, 12, 21, 21, 0, tzinfo=UTC))
         self.assertEqual(len(self.app.bot.sent), 1)
+
+    async def test_evening_personalized_progress(self):
+        self.storage.ensure_user(1)
+        self.storage.set_reminder(1, "12:00")
+        self.storage.set_targets(1, 2000, 140, 55, 250)
+        self.storage.add_entry(1, "Каша", 100, (300.0, 10.0, 5.0, 40.0), local_date="2026-12-18")
+        now = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+        await reminder_tick(self.app, now)
+        text = self.app.bot.sent[0][1]
+        self.assertIn("300", text)          # eaten
+        self.assertIn("2000", text)         # target
+        self.assertIn("Осталось", text)     # under target
+
+    async def test_evening_personalized_over_target(self):
+        self.storage.ensure_user(1)
+        self.storage.set_reminder(1, "12:00")
+        self.storage.set_targets(1, 2000, 140, 55, 250)
+        self.storage.add_entry(1, "Пирог", 500, (2500.0, 20.0, 100.0, 300.0), local_date="2026-12-18")
+        now = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+        await reminder_tick(self.app, now)
+        self.assertIn("Перебор", self.app.bot.sent[0][1])
+
+    async def test_auto_backup_sunday_once(self):
+        self.storage.ensure_user(1)
+        with self.storage._connect() as db:
+            db.execute("UPDATE users SET auto_backup=1 WHERE user_id=1")
+        sunday = datetime(2026, 12, 20, 21, 30, tzinfo=UTC)
+        await reminder_tick(self.app, sunday)
+        self.assertEqual(len(self.app.bot.documents), 1)
+        chat_id, filename = self.app.bot.documents[0]
+        self.assertEqual(chat_id, 1)
+        self.assertIn("kbju_backup_", filename)
+        self.assertTrue(filename.endswith(".json"))
+        await reminder_tick(self.app, sunday)
+        self.assertEqual(len(self.app.bot.documents), 1)  # marked per ISO week
+        await reminder_tick(self.app, datetime(2026, 12, 21, 21, 30, tzinfo=UTC))
+        self.assertEqual(len(self.app.bot.documents), 1)  # not Sunday
 
     async def test_telegram_error_is_swallowed_and_marked(self):
         self.storage.ensure_user(1)

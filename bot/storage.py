@@ -134,6 +134,17 @@ class Storage:
                     carbs REAL NOT NULL,
                     PRIMARY KEY(user_id, recipe_name, pos)
                 );
+                CREATE TABLE IF NOT EXISTS custom_foods (
+                    user_id INTEGER NOT NULL,
+                    query_norm TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    kcal REAL NOT NULL,
+                    protein REAL NOT NULL,
+                    fat REAL NOT NULL,
+                    carbs REAL NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY(user_id, query_norm)
+                );
                 """
             )
             self._migrate(db)
@@ -151,6 +162,11 @@ class Storage:
                 "lang": "TEXT NOT NULL DEFAULT 'ru'",
                 "water_reminder": "TEXT",
                 "water_reminder_sent_date": "TEXT",
+                "water_reminder2": "TEXT",
+                "target_weight": "REAL",
+                "target_weight_date": "TEXT",
+                "auto_backup": "INTEGER DEFAULT 0",
+                "auto_backup_sent": "TEXT",
             },
             "food_logs": {"meal": "TEXT NOT NULL DEFAULT ''"},
         }
@@ -228,10 +244,32 @@ class Storage:
         with self._connect() as db:
             db.execute("UPDATE users SET sex=?, age=?, height=? WHERE user_id=?", (sex, age, height, user_id))
 
-    def set_water_reminder(self, user_id: int, reminder_time: str | None) -> None:
+    def set_water_reminder(
+        self, user_id: int, reminder_time: str | None, reminder_time2: str | None = None
+    ) -> None:
         self.ensure_user(user_id)
         with self._connect() as db:
-            db.execute("UPDATE users SET water_reminder=?, water_reminder_sent_date=NULL WHERE user_id=?", (reminder_time, user_id))
+            db.execute(
+                "UPDATE users SET water_reminder=?, water_reminder2=?, water_reminder_sent_date=NULL "
+                "WHERE user_id=?",
+                (reminder_time, reminder_time2, user_id),
+            )
+
+    def set_goal_weight(self, user_id: int, weight: float | None, when: str | None = None) -> None:
+        self.ensure_user(user_id)
+        with self._connect() as db:
+            db.execute(
+                "UPDATE users SET target_weight=?, target_weight_date=? WHERE user_id=?",
+                (weight, when, user_id),
+            )
+
+    def set_auto_backup(self, user_id: int, enabled: bool) -> None:
+        self.ensure_user(user_id)
+        with self._connect() as db:
+            db.execute(
+                "UPDATE users SET auto_backup=?, auto_backup_sent=NULL WHERE user_id=?",
+                (1 if enabled else 0, user_id),
+            )
 
     # -------------------------------------------------------- food logs
 
@@ -335,6 +373,26 @@ class Storage:
             return None
         return self.update_entry(user_id, entries[-1].id, grams, nutrients)
 
+    def move_entry(self, user_id: int, entry_id: int, new_local_date: str) -> LogEntry | None:
+        """Move an entry to another date, keeping its local time of day (and recomputing the meal)."""
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT id,name,grams,kcal,protein,fat,carbs,logged_at,meal FROM food_logs WHERE id=? AND user_id=?",
+                (entry_id, user_id),
+            ).fetchone()
+            if row is None:
+                return None
+            user = self.get_user(user_id)
+            local = datetime.fromisoformat(row["logged_at"]).astimezone(ZoneInfo(user["timezone"]))
+            new_local = datetime.combine(date.fromisoformat(new_local_date), local.time(), tzinfo=local.tzinfo)
+            new_logged_at = new_local.astimezone(UTC).isoformat()
+            meal = auto_meal(new_local)
+            db.execute(
+                "UPDATE food_logs SET local_date=?, logged_at=?, meal=? WHERE id=? AND user_id=?",
+                (new_local_date, new_logged_at, meal, entry_id, user_id),
+            )
+        return LogEntry(row["id"], row["name"], row["grams"], row["kcal"], row["protein"], row["fat"], row["carbs"], new_logged_at, meal)
+
     def last_entry_for_name(self, user_id: int, name: str) -> LogEntry | None:
         with self._connect() as db:
             row = db.execute(
@@ -361,11 +419,13 @@ class Storage:
         grams: float,
         nutrients: tuple[float, float, float, float],
         logged_at: str,
+        meal: str | None = None,
     ) -> None:
-        try:
-            meal = auto_meal(datetime.fromisoformat(logged_at))
-        except ValueError:
-            meal = "перекус"
+        if meal is None:
+            try:
+                meal = auto_meal(datetime.fromisoformat(logged_at))
+            except ValueError:
+                meal = "перекус"
         self.ensure_user(user_id)
         with self._connect() as db:
             db.execute(
@@ -386,6 +446,27 @@ class Storage:
                 (user_id, since_day),
             ).fetchall()
         return {row["local_date"]: (round(row["kcal"], 1), row["c"]) for row in rows}
+
+    def meal_totals(self, user_id: int, since_day: str) -> dict[str, tuple[float, int]]:
+        """Per meal over [since_day, today]: (total kcal, days with that meal)."""
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT meal, SUM(kcal) AS kcal, COUNT(DISTINCT local_date) AS days FROM food_logs "
+                "WHERE user_id=? AND local_date>=? GROUP BY meal",
+                (user_id, since_day),
+            ).fetchall()
+        return {row["meal"] or "перекус": (round(row["kcal"], 1), row["days"]) for row in rows}
+
+    def macros_since(self, user_id: int, since_day: str) -> tuple[float, float, float, float]:
+        """Window totals: (kcal, protein, fat, carbs)."""
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT COALESCE(SUM(kcal),0) AS kcal, COALESCE(SUM(protein),0) AS p, "
+                "COALESCE(SUM(fat),0) AS f, COALESCE(SUM(carbs),0) AS c FROM food_logs "
+                "WHERE user_id=? AND local_date>=?",
+                (user_id, since_day),
+            ).fetchone()
+        return (round(row["kcal"], 1), round(row["p"], 1), round(row["f"], 1), round(row["c"], 1))
 
     def streak_days(self, user_id: int) -> int:
         """Consecutive days with at least one entry, counting back from today (or yesterday if today is empty)."""
@@ -461,6 +542,67 @@ class Storage:
                 (user_id, limit),
             ).fetchall()
         return [(row["name"], row["c"]) for row in rows]
+
+    # ------------------------------------------------------ custom foods
+
+    @staticmethod
+    def _norm(text: str) -> str:
+        import re
+        import unicodedata
+
+        text = text.lower().replace("ё", "е")
+        text = unicodedata.normalize("NFKC", text)
+        return re.sub(r"[^\w%]+", " ", text).strip()
+
+    def save_custom_food(
+        self, user_id: int, name: str, nutrients: tuple[float, float, float, float]
+    ) -> None:
+        """User-declared food with per-100 g macros; searched before the catalog."""
+        self.ensure_user(user_id)
+        with self._connect() as db:
+            db.execute(
+                "INSERT INTO custom_foods(user_id,query_norm,name,kcal,protein,fat,carbs,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(user_id,query_norm) DO UPDATE SET "
+                "name=excluded.name,kcal=excluded.kcal,protein=excluded.protein,"
+                "fat=excluded.fat,carbs=excluded.carbs",
+                (user_id, self._norm(name), name, *nutrients, datetime.now(UTC).isoformat()),
+            )
+
+    def list_custom_foods(self, user_id: int) -> list[dict]:
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT name,kcal,protein,fat,carbs FROM custom_foods WHERE user_id=? ORDER BY name",
+                (user_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def find_custom_food(self, user_id: int, query: str) -> dict | None:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT name,kcal,protein,fat,carbs FROM custom_foods WHERE user_id=? AND query_norm=?",
+                (user_id, self._norm(query)),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def custom_food_matches(self, user_id: int, query: str) -> list[dict]:
+        """Partial matches: the query contains the food name or vice versa."""
+        needle = self._norm(query)
+        if not needle:
+            return []
+        foods = self.list_custom_foods(user_id)
+        return [
+            food
+            for food in foods
+            if (n := self._norm(food["name"])) and (n in needle or needle in n)
+        ]
+
+    def delete_custom_food(self, user_id: int, name: str) -> bool:
+        with self._connect() as db:
+            cursor = db.execute(
+                "DELETE FROM custom_foods WHERE user_id=? AND query_norm=?",
+                (user_id, self._norm(name)),
+            )
+        return cursor.rowcount > 0
 
     # ------------------------------------------------------------- water
 
@@ -675,18 +817,49 @@ class Storage:
             db.execute("UPDATE users SET reminder_sent_date=? WHERE user_id=?", (day, user_id))
 
     def users_due_for_water_reminder(self, now_utc: datetime) -> list[dict]:
+        """Two slots per day are supported; the marker stores «date HH:MM» so both can fire."""
         with self._connect() as db:
-            users = [dict(row) for row in db.execute("SELECT * FROM users WHERE water_reminder IS NOT NULL")]
+            users = [
+                dict(row)
+                for row in db.execute(
+                    "SELECT * FROM users WHERE water_reminder IS NOT NULL OR water_reminder2 IS NOT NULL"
+                )
+            ]
         due: list[dict] = []
         for user in users:
             local_now = now_utc.astimezone(ZoneInfo(user["timezone"]))
-            if local_now.strftime("%H:%M") == user["water_reminder"] and user["water_reminder_sent_date"] != local_now.date().isoformat():
+            hhmm = local_now.strftime("%H:%M")
+            times = [value for value in (user.get("water_reminder"), user.get("water_reminder2")) if value]
+            stamp = f"{local_now.date().isoformat()} {hhmm}"
+            if hhmm in times and user.get("water_reminder_sent_date") != stamp:
                 due.append(user)
         return due
 
-    def mark_water_reminder_sent(self, user_id: int, day: str) -> None:
+    def mark_water_reminder_sent(self, user_id: int, stamp: str) -> None:
         with self._connect() as db:
-            db.execute("UPDATE users SET water_reminder_sent_date=? WHERE user_id=?", (day, user_id))
+            db.execute("UPDATE users SET water_reminder_sent_date=? WHERE user_id=?", (stamp, user_id))
+
+    def users_due_for_backup(self, now_utc: datetime) -> list[dict]:
+        """Auto-backup: Sunday 21:00-22:00 local, once per ISO week."""
+        with self._connect() as db:
+            users = [dict(row) for row in db.execute("SELECT * FROM users WHERE auto_backup=1")]
+        due: list[dict] = []
+        for user in users:
+            try:
+                local = now_utc.astimezone(ZoneInfo(user["timezone"]))
+            except (KeyError, ValueError):
+                continue
+            if local.weekday() != 6 or not 21 <= local.hour < 22:
+                continue
+            iso = local.isocalendar()
+            week_key = f"{iso.year}-W{iso.week:02d}"
+            if user.get("auto_backup_sent") != week_key:
+                due.append({**user, "week_key": week_key})
+        return due
+
+    def mark_auto_backup_sent(self, user_id: int, week_key: str) -> None:
+        with self._connect() as db:
+            db.execute("UPDATE users SET auto_backup_sent=? WHERE user_id=?", (week_key, user_id))
 
     # --------------------------------------------------------------- reset
 
