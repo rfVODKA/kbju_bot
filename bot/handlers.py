@@ -75,6 +75,14 @@ QUICK_TEXT_ACTIONS = {
     "repeat": "repeat",
     "помощь": "help",
     "help": "help",
+    "сброс": "reset",
+    "сбросить": "reset",
+    "очистить": "reset",
+    "очистить дневник": "reset",
+    "удали всё": "reset",
+    "удалить всё": "reset",
+    "clear": "reset",
+    "reset": "reset",
 }
 
 # Setup wizard (P0): Mifflin-St Jeor + activity/goal multipliers.
@@ -180,6 +188,82 @@ async def undo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(
         t("ok.deleted", lang, name=html.escape(entry.name), grams=fmt_num(entry.grams)), parse_mode="HTML"
     )
+
+
+def _undo_keyboard(lang: str) -> InlineKeyboardMarkup:
+    """↩️ button attached under a log message: removes today's last entry."""
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(t("btn.undo", lang), callback_data="undo:last")]]
+    )
+
+
+async def undo_last(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """↩️ inline button: undo today's last entry right from the log message."""
+    query = update.callback_query
+    storage: Storage = context.application.bot_data["storage"]
+    user_id = query.from_user.id
+    lang = _lang(storage.get_user(user_id))
+    entry = storage.undo_today(user_id)
+    if entry is None:
+        await query.answer(t("error.no_entries_today", lang))
+        return
+    await query.answer()
+    try:
+        await query.edit_message_text(
+            t("ok.undone", lang, name=html.escape(entry.name), grams=fmt_num(entry.grams)),
+            parse_mode="HTML",
+        )
+    except TelegramError:
+        pass
+
+
+async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/reset — wipe the diary (food only or everything) with an inline confirmation."""
+    storage: Storage = context.application.bot_data["storage"]
+    user_id = _user_id(update)
+    lang = _lang(storage.get_user(user_id))
+    keyboard = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton(t("btn.reset", lang), callback_data="reset:entries")],
+            [InlineKeyboardButton(t("btn.reset_all", lang), callback_data="reset:all")],
+            [InlineKeyboardButton(t("btn.no", lang), callback_data="reset:cancel")],
+        ]
+    )
+    await update.effective_message.reply_text(t("ok.reset_ask", lang), reply_markup=keyboard)
+
+
+async def reset_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Inline confirmation for /reset: reset:entries | reset:all | reset:cancel."""
+    query = update.callback_query
+    storage: Storage = context.application.bot_data["storage"]
+    user_id = query.from_user.id
+    lang = _lang(storage.get_user(user_id))
+    action = query.data.split(":", 1)[1] if ":" in query.data else "cancel"
+    if action == "cancel":
+        await query.answer()
+        await query.edit_message_text(t("ok.reset_cancelled", lang))
+        return
+    if action not in {"entries", "all"}:
+        await query.answer()
+        return
+    await query.answer()
+    counts = storage.reset_user(user_id, scope=action)
+    if action == "all":
+        text = t(
+            "ok.reset_done_all",
+            lang,
+            food=counts.get("food", 0),
+            water=counts.get("water", 0),
+            weight=counts.get("weight", 0),
+            recipes=counts.get("recipes", 0),
+            aliases=counts.get("aliases", 0),
+        )
+    else:
+        text = t("ok.reset_done", lang, n=counts.get("food", 0))
+    try:
+        await query.edit_message_text(text)
+    except TelegramError:
+        pass
 
 
 async def delete_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1228,6 +1312,7 @@ async def _handle_single_item(
                 badges=_achievements_note(storage, user_id, lang),
             ),
             parse_mode="HTML",
+            reply_markup=_undo_keyboard(lang),
         )
         return
     foods, approximate, throttled = await _find_candidates(context, item.query, user_id)
@@ -1281,7 +1366,9 @@ async def _handle_multiple_items(
         lines.extend(logged_lines)
         lines.append(_day_status(storage, user_id, lang))
         lines.append(_achievements_note(storage, user_id, lang))
-        await update.effective_message.reply_text("\n".join(lines), parse_mode="HTML")
+        await update.effective_message.reply_text(
+            "\n".join(lines), parse_mode="HTML", reply_markup=_undo_keyboard(lang)
+        )
     for item in ambiguous:
         foods, approximate, throttled = await _find_candidates(context, item.query, user_id)
         if not foods:
@@ -1683,23 +1770,8 @@ async def find_food(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await message.reply_text(t("error.empty_text", lang))
         return
 
-    if raw.isdigit() and 8 <= len(raw) <= 14:
-        if not _rate_ok(context, user_id):
-            await message.reply_text(t("error.rate_limit", lang))
-            return
-        food = await context.application.bot_data["catalog"].barcode(raw)
-        if not food:
-            await message.reply_text(t("error.barcode_not_found", lang))
-            return
-        item = FoodItem(query=f"штрихкод {raw}", grams=100.0, explicit_amount=True, raw=raw)
-        await _offer_foods(update, context, [food], item, f"штрихкод {raw}")
-        return
-
-    corrected = parse_correction(raw)
-    if corrected is not None:
-        await _handle_correction(update, context, corrected)
-        return
-
+    # Quick keyboard actions are matched first so buttons (📊 💧 🔥 ✏️ ❓ 🗑)
+    # always answer instantly and never fall into food parsing or the catalog.
     normalized = _normalize(raw)
     quick_action = QUICK_TEXT_ACTIONS.get(normalized)
     if quick_action == "today":
@@ -1716,6 +1788,26 @@ async def find_food(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if quick_action == "help":
         await help_command(update, context)
+        return
+    if quick_action == "reset":
+        await reset_command(update, context)
+        return
+
+    if raw.isdigit() and 8 <= len(raw) <= 14:
+        if not _rate_ok(context, user_id):
+            await message.reply_text(t("error.rate_limit", lang))
+            return
+        food = await context.application.bot_data["catalog"].barcode(raw)
+        if not food:
+            await message.reply_text(t("error.barcode_not_found", lang))
+            return
+        item = FoodItem(query=f"штрихкод {raw}", grams=100.0, explicit_amount=True, raw=raw)
+        await _offer_foods(update, context, [food], item, f"штрихкод {raw}")
+        return
+
+    corrected = parse_correction(raw)
+    if corrected is not None:
+        await _handle_correction(update, context, corrected)
         return
 
     if normalized in {"мой обычный завтрак", "мой завтрак", "обычный завтрак"} or normalized.startswith(
@@ -1788,6 +1880,7 @@ async def choose_food(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 badges=_achievements_note(storage, user_id, lang),
             ),
             parse_mode="HTML",
+            reply_markup=_undo_keyboard(lang),
         )
         return
     index = int(parts[0])
@@ -1816,6 +1909,7 @@ async def choose_food(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             badges=_achievements_note(storage, user_id, lang),
         ),
         parse_mode="HTML",
+        reply_markup=_undo_keyboard(lang),
     )
 
 

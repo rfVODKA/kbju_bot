@@ -47,6 +47,8 @@ from .handlers import (
     repeat_command,
     repeat_last,
     report_command,
+    reset_command,
+    reset_confirm,
     set_target,
     set_timezone,
     setup_callback,
@@ -56,6 +58,7 @@ from .handlers import (
     stats_command,
     stats_view,
     undo,
+    undo_last,
     water_command,
     waterlimit_command,
     waterreminder_command,
@@ -199,6 +202,9 @@ def main() -> None:
     application.add_handler(CommandHandler("day", day_command))
     application.add_handler(CommandHandler("add", add_command))
     application.add_handler(CommandHandler("lang", lang_command))
+    application.add_handler(CommandHandler("reset", reset_command))
+    application.add_handler(CallbackQueryHandler(reset_confirm, pattern=r"^reset:"))
+    application.add_handler(CallbackQueryHandler(undo_last, pattern=r"^undo:"))
     application.add_handler(CallbackQueryHandler(setup_callback, pattern=r"^setup:"))
     application.add_handler(CallbackQueryHandler(day_view_callback, pattern=r"^day:"))
     application.add_handler(CallbackQueryHandler(stats_view, pattern=r"^stats:"))

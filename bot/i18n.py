@@ -30,6 +30,7 @@ RU: dict[str, str] = {
         "/day [дата] — прошлый день · /add дата продукт — запись задним числом\n"
         "/delete 2 — удалить запись №2 · /edit 2 150 — исправить её вес\n"
         "/undo — удалить последнюю запись\n"
+        "/reset — удалить все записи еды, с подтверждением; /reset all — полный сброс дневника\n"
         "/card — красивая картинка-итог для сторис\n"
         "/stats — неделя или месяц: среднее, график, стрик, вес, достижения 🏅\n"
         "/weight 75.5 — записать вес тела\n"
@@ -111,6 +112,18 @@ RU: dict[str, str] = {
     "error.setup_bad_weight": "Вес — число от 20 до 300 кг.",
     "error.rate_limit": "Слишком много запросов к каталогу — подожди минуту и повтори.",
     "error.waterreminder_format": "Формат: /waterreminder 13:00 или /waterreminder off.",
+    "ok.reset_ask": "🗑 Что удалить?\n"
+    "• «Все записи» — вся еда за всё время\n"
+    "• «Полный сброс» — еда, вода, вес, рецепты, достижения и память продуктов\n\n"
+    "Профиль, цели, язык и настройки останутся.",
+    "ok.reset_done": "🗑 Удалено записей еды: {n}.\nПрофиль, цели и настройки сохранены.",
+    "ok.reset_done_all": "🗑 Полный сброс: еда {food}, вода {water}, вес {weight}, рецепты {recipes}, память {aliases}.\n"
+    "Профиль, цели и настройки сохранены.",
+    "ok.reset_cancelled": "Отменено — ничего не удалял.",
+    "btn.reset": "🗑 Все записи",
+    "btn.reset_all": "⚠️ Полный сброс",
+    "btn.undo": "↩️ Отменить последнюю",
+    "ok.undone": "↩️ Удалил: {name}, {grams} г.\nИтог: /today",
     "inline.help_title": "Как пользоваться ботом",
     "inline.help_desc": "Напиши продукт и вес, например «банан 120 г»",
     "inline.help_body": "🍌 КБЖУ-бот: пиши продукты и вес — он посчитает калории за день. Начни с /start.",
@@ -308,6 +321,7 @@ EN: dict[str, str] = {
         "/day [date] — a past day · /add date product — back-dated log\n"
         "/delete 2 — remove entry #2 · /edit 2 150 — fix its weight\n"
         "/undo — remove the last entry\n"
+        "/reset — delete all food entries, with confirmation; /reset all — full diary reset\n"
         "/card — a pretty shareable day card\n"
         "/stats — week or month: average, chart, streak, weight, badges 🏅\n"
         "/weight 75.5 — log body weight\n"
@@ -387,6 +401,18 @@ EN: dict[str, str] = {
     "error.setup_bad_weight": "Weight must be a number from 20 to 300 kg.",
     "error.rate_limit": "Too many catalog requests — wait a minute and try again.",
     "error.waterreminder_format": "Format: /waterreminder 13:00 or /waterreminder off.",
+    "ok.reset_ask": "🗑 What should I delete?\n"
+    "• «All entries» — every food log, all time\n"
+    "• «Full reset» — food, water, weight, recipes, badges and product memory\n\n"
+    "Profile, goals, language and settings stay.",
+    "ok.reset_done": "🗑 Removed {n} food entries.\nProfile, goals and settings kept.",
+    "ok.reset_done_all": "🗑 Full reset: food {food}, water {water}, weight {weight}, recipes {recipes}, memory {aliases}.\n"
+    "Profile, goals and settings kept.",
+    "ok.reset_cancelled": "Cancelled — nothing was removed.",
+    "btn.reset": "🗑 All entries",
+    "btn.reset_all": "⚠️ Full reset",
+    "btn.undo": "↩️ Undo last",
+    "ok.undone": "↩️ Removed: {name}, {grams} g.\nSummary: /today",
     "inline.help_title": "How to use the bot",
     "inline.help_desc": "Send a product and weight, e.g. «banana 100 g»",
     "inline.help_body": "🍌 KBJU bot: send foods and weight — it counts the day's calories. Start with /start.",

@@ -373,6 +373,101 @@ class TodayHintTests(HandlerTestCase):
         self.assertIn("Ж 0.3/70", text)
 
 
+class ResetTests(HandlerTestCase):
+    def _seed(self, full: bool = False) -> None:
+        self.storage.add_entry(self.uid, "Банан", 100, (89, 1.1, 0.3, 22.8))
+        self.storage.add_entry(self.uid, "Каша", 150, (110, 4, 2, 18))
+        self.storage.set_targets(self.uid, 2000, 120, 70, 220)
+        self.storage.set_weight(self.uid, 80.0)
+        if full:
+            self.storage.set_lang(self.uid, "en")
+            self.storage.set_profile(self.uid, "m", 30, 180)
+            self.storage.add_water(self.uid, self.storage.local_date(self.uid), 3)
+            self.storage.add_achievements(self.uid, ["first_log"])
+            self.storage.remember_food(
+                self.uid, "буэно", {"name": "Kinder Bueno", "kcal": 563, "protein": 8.5, "fat": 35.4, "carbs": 49.4}
+            )
+            self.storage.save_recipe(self.uid, "суп", 2, (100, 5, 5, 10), [("Вода", 1000.0, 0.0, 0.0, 0.0, 0.0)])
+
+    async def test_reset_menu_and_entries_scope(self):
+        self._seed()
+        update = self.update()
+        await handlers.reset_command(update, self.context())
+        self.assertIn("Что удалить", update.effective_message.texts[0])
+        keyboard = update.effective_message.last[2]["reply_markup"]
+        callbacks = [button.callback_data for row in keyboard.inline_keyboard for button in row]
+        self.assertEqual(callbacks, ["reset:entries", "reset:all", "reset:cancel"])
+
+        update, callback, context = self.callback("reset:entries")
+        await handlers.reset_confirm(update, context)
+        entries, _ = self.storage.today(self.uid)
+        self.assertEqual(entries, [])
+        user = self.storage.get_user(self.uid)
+        self.assertEqual(user["target_kcal"], 2000)  # goals kept
+        self.assertEqual(self.storage.latest_weight(self.uid)[0], 80.0)  # weight kept
+        self.assertIn("Удалено записей еды: 2", callback.edited[0][0])
+
+    async def test_reset_all_keeps_profile(self):
+        self._seed(full=True)
+        update, callback, context = self.callback("reset:all")
+        await handlers.reset_confirm(update, context)
+        entries, _ = self.storage.today(self.uid)
+        self.assertEqual(entries, [])
+        self.assertEqual(self.storage.get_water(self.uid, self.storage.local_date(self.uid)), 0)
+        self.assertIsNone(self.storage.latest_weight(self.uid))
+        self.assertEqual(self.storage.achievement_keys(self.uid), set())
+        self.assertEqual(self.storage.list_recipes(self.uid), [])
+        self.assertIsNone(self.storage.recall_food(self.uid, "буэно"))
+        user = self.storage.get_user(self.uid)
+        self.assertEqual(user["lang"], "en")  # settings kept
+        self.assertEqual(user["target_kcal"], 2000)
+        self.assertEqual((user["sex"], user["age"]), ("m", 30))
+        # The user switched to English in the seed — the confirmation is localized too.
+        self.assertIn("Full reset", callback.edited[0][0])
+
+    async def test_reset_cancel(self):
+        self._seed()
+        update, callback, context = self.callback("reset:cancel")
+        await handlers.reset_confirm(update, context)
+        entries, _ = self.storage.today(self.uid)
+        self.assertEqual(len(entries), 2)
+        self.assertIn("Отменено", callback.edited[0][0])
+
+    async def test_quick_text_opens_reset_menu(self):
+        self._seed()
+        update = self.update("сброс")
+        await handlers.find_food(update, self.context())
+        self.assertIn("Что удалить", update.effective_message.texts[0])
+
+
+class UndoButtonTests(HandlerTestCase):
+    async def test_undo_button_removes_last_entry(self):
+        self.storage.add_entry(self.uid, "Банан", 100, (89, 1.1, 0.3, 22.8))
+        update, callback, context = self.callback("undo:last")
+        await handlers.undo_last(update, context)
+        entries, _ = self.storage.today(self.uid)
+        self.assertEqual(entries, [])
+        self.assertIn("Удалил", callback.edited[0][0])
+        self.assertIn("Банан", callback.edited[0][0])
+
+    async def test_undo_button_on_empty_day(self):
+        update, callback, context = self.callback("undo:last")
+        await handlers.undo_last(update, context)
+        self.assertTrue(callback.answers)
+        self.assertIn("нечего удалять", callback.answers[0])
+
+    async def test_log_reply_carries_undo_button(self):
+        self.storage.remember_food(
+            self.uid, "буэно", {"name": "Kinder Bueno", "kcal": 563, "protein": 8.5, "fat": 35.4, "carbs": 49.4}
+        )
+        update = self.update("буэно")
+        await handlers.find_food(update, self.context())
+        reply_markup = update.effective_message.last[2].get("reply_markup")
+        self.assertIsNotNone(reply_markup)
+        callbacks = [button.callback_data for row in reply_markup.inline_keyboard for button in row]
+        self.assertIn("undo:last", callbacks)
+
+
 class I18nParityTests(unittest.TestCase):
     def test_ru_en_key_sets_match(self):
         self.assertEqual(set(RU), set(EN))

@@ -687,3 +687,30 @@ class Storage:
     def mark_water_reminder_sent(self, user_id: int, day: str) -> None:
         with self._connect() as db:
             db.execute("UPDATE users SET water_reminder_sent_date=? WHERE user_id=?", (day, user_id))
+
+    # --------------------------------------------------------------- reset
+
+    def reset_user(self, user_id: int, scope: str = "entries") -> dict[str, int]:
+        """Delete diary data; profile, targets, language and settings always stay.
+
+        scope='entries' wipes food logs only; 'all' also wipes water, weight,
+        achievements, recipes, the usual breakfast and product memory.
+        """
+        counts: dict[str, int] = {}
+        with self._connect() as db:
+            counts["food"] = db.execute("DELETE FROM food_logs WHERE user_id=?", (user_id,)).rowcount
+            if scope == "all":
+                counts["water"] = db.execute("DELETE FROM water_logs WHERE user_id=?", (user_id,)).rowcount
+                counts["weight"] = db.execute("DELETE FROM weight_logs WHERE user_id=?", (user_id,)).rowcount
+                counts["achievements"] = db.execute(
+                    "DELETE FROM achievements WHERE user_id=?", (user_id,)
+                ).rowcount
+                db.execute("DELETE FROM recipe_items WHERE user_id=?", (user_id,))
+                counts["recipes"] = db.execute("DELETE FROM recipes WHERE user_id=?", (user_id,)).rowcount
+                counts["breakfast"] = db.execute(
+                    "DELETE FROM usual_breakfast WHERE user_id=?", (user_id,)
+                ).rowcount
+                counts["aliases"] = db.execute(
+                    "DELETE FROM food_aliases WHERE user_id=?", (user_id,)
+                ).rowcount
+        return counts
