@@ -468,6 +468,121 @@ class UndoButtonTests(HandlerTestCase):
         self.assertIn("undo:last", callbacks)
 
 
+class FreqButtonTests(HandlerTestCase):
+    async def test_frequent_staple_shown_without_duplicates(self):
+        for _ in range(5):
+            self.storage.add_entry(self.uid, "Гречка", 100, (100, 4, 2, 18))
+        self.storage.add_entry(self.uid, "Овсянка", 100, (88, 3, 2, 15))
+        self.storage.add_entry(self.uid, "Кофе", 100, (5, 0, 0, 0))
+        self.storage.add_entry(self.uid, "Банан", 100, (89, 1, 0, 23))
+        update = self.update()
+        await handlers.show_today(update, self.context())
+        keyboard = update.effective_message.last[2]["reply_markup"]
+        rows = [[(button.callback_data, button.text) for button in row] for row in keyboard.inline_keyboard]
+        flat = [callback for row in rows for callback, _text in row]
+        # 🔁 row: three most recent distinct names.
+        self.assertIn("again:Банан", flat)
+        # 🍽 row: the all-time staple that is not already in 🔁.
+        freq_rows = [row for row in rows if any(text.startswith("🍽") for _cb, text in row)]
+        self.assertTrue(freq_rows, rows)
+        self.assertTrue(any(cb == "again:Гречка" for cb, _text in freq_rows[0]))
+        # No duplicate buttons.
+        self.assertEqual(len(flat), len(set(flat)))
+
+
+class BatchUndoTests(HandlerTestCase):
+    async def test_multi_log_undo_all(self):
+        self.storage.remember_food(
+            self.uid, "хлеб", {"name": "Хлеб ржаной", "kcal": 200, "protein": 7, "fat": 1, "carbs": 40}
+        )
+        self.storage.remember_food(
+            self.uid, "чай", {"name": "Чай с сахаром", "kcal": 40, "protein": 0, "fat": 0, "carbs": 10}
+        )
+        update = self.update("хлеб и чай")
+        await handlers.find_food(update, self.context())
+        entries, _ = self.storage.today(self.uid)
+        self.assertEqual(len(entries), 2)
+        reply_markup = update.effective_message.last[2].get("reply_markup")
+        self.assertIsNotNone(reply_markup)
+        callbacks = [button.callback_data for row in reply_markup.inline_keyboard for button in row]
+        batch = [cb for cb in callbacks if cb.startswith("undob:")]
+        self.assertEqual(len(batch), 1)
+
+        update, callback, context = self.callback(batch[0])
+        await handlers.undo_batch(update, context)
+        entries, _ = self.storage.today(self.uid)
+        self.assertEqual(entries, [])
+        self.assertIn("поз", callback.edited[0][0])
+
+    async def test_expired_batch_is_graceful(self):
+        update, callback, context = self.callback("undob:deadbeef")
+        await handlers.undo_batch(update, context)
+        self.assertTrue(callback.answers)
+        self.assertIn("отменено", callback.answers[0])
+
+
+class ChartTests(HandlerTestCase):
+    async def test_chart_renders_png(self):
+        self.storage.add_entry(self.uid, "Банан", 100, (89, 1.1, 0.3, 22.8))
+        yesterday = (date.fromisoformat(self.storage.local_date(self.uid)) - timedelta(days=1)).isoformat()
+        self.storage.add_entry(self.uid, "Каша", 150, (110, 4, 2, 18), local_date=yesterday)
+        update = self.update()
+        await handlers.chart_command(update, self.context())
+        kind, photo, kwargs = update.effective_message.last
+        self.assertEqual(kind, "photo")
+        payload = photo.read()
+        self.assertTrue(payload.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertGreater(len(payload), 5000)
+        self.assertIn("Калории", kwargs.get("caption") or "")
+
+    async def test_chart_quick_action(self):
+        update = self.update("график")
+        await handlers.find_food(update, self.context())
+        kind, _photo, _kwargs = update.effective_message.last
+        self.assertEqual(kind, "photo")
+
+
+class MoreMenuTests(HandlerTestCase):
+    async def test_menu_opens_and_runs_chart(self):
+        update = self.update("ещё")
+        await handlers.find_food(update, self.context())
+        text = update.effective_message.texts[0]
+        self.assertIn("Быстрые команды", text)
+        reply_markup = update.effective_message.last[2]["reply_markup"]
+        callbacks = [button.callback_data for row in reply_markup.inline_keyboard for button in row]
+        for expected in ("cmd:setup", "cmd:chart", "cmd:reset", "cmd:lang", "cmd:close"):
+            self.assertIn(expected, callbacks)
+
+        update, callback, context = self.callback("cmd:chart")
+        await handlers.more_menu(update, context)
+        kind, _photo, _kwargs = update.effective_message.last
+        self.assertEqual(kind, "photo")
+
+    async def test_setup_via_menu(self):
+        update, callback, context = self.callback("cmd:setup")
+        await handlers.more_menu(update, context)
+        self.assertTrue(update.effective_message.texts)
+        self.assertIn("Твой пол", update.effective_message.texts[0])
+        self.assertIn(self.uid, self.bot_data["setup"])
+
+    async def test_language_via_menu(self):
+        update, callback, context = self.callback("cmd:lang")
+        await handlers.more_menu(update, context)
+        reply_markup = callback.edited[0][1]["reply_markup"]
+        callbacks = [button.callback_data for row in reply_markup.inline_keyboard for button in row]
+        self.assertIn("cmd:setlang:en", callbacks)
+
+        update, callback, context = self.callback("cmd:setlang:en")
+        await handlers.more_menu(update, context)
+        self.assertEqual(self.storage.get_user(self.uid)["lang"], "en")
+        self.assertIn("English", callback.edited[0][0])
+
+    async def test_close_menu(self):
+        update, callback, context = self.callback("cmd:close")
+        await handlers.more_menu(update, context)
+        self.assertIn("закрыто", callback.edited[0][0])
+
+
 class I18nParityTests(unittest.TestCase):
     def test_ru_en_key_sets_match(self):
         self.assertEqual(set(RU), set(EN))

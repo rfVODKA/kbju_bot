@@ -26,6 +26,7 @@ from .handlers import (
     backup_command,
     breakfast_command,
     card_command,
+    chart_command,
     choose_food,
     day_command,
     day_view_callback,
@@ -38,6 +39,7 @@ from .handlers import (
     import_csv,
     inline_search,
     lang_command,
+    more_menu,
     photo_barcode,
     quick_water,
     recipe_apply,
@@ -58,6 +60,7 @@ from .handlers import (
     stats_command,
     stats_view,
     undo,
+    undo_batch,
     undo_last,
     water_command,
     waterlimit_command,
@@ -203,8 +206,11 @@ def main() -> None:
     application.add_handler(CommandHandler("add", add_command))
     application.add_handler(CommandHandler("lang", lang_command))
     application.add_handler(CommandHandler("reset", reset_command))
+    application.add_handler(CommandHandler("chart", chart_command))
     application.add_handler(CallbackQueryHandler(reset_confirm, pattern=r"^reset:"))
     application.add_handler(CallbackQueryHandler(undo_last, pattern=r"^undo:"))
+    application.add_handler(CallbackQueryHandler(undo_batch, pattern=r"^undob:"))
+    application.add_handler(CallbackQueryHandler(more_menu, pattern=r"^cmd:"))
     application.add_handler(CallbackQueryHandler(setup_callback, pattern=r"^setup:"))
     application.add_handler(CallbackQueryHandler(day_view_callback, pattern=r"^day:"))
     application.add_handler(CallbackQueryHandler(stats_view, pattern=r"^stats:"))

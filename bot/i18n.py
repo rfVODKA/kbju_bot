@@ -17,7 +17,7 @@ RU: dict[str, str] = {
         "Понимаю порции: <b>один батончик</b>, <b>стакан сока</b>, <b>кусок пиццы</b>. Штрихкод — цифрами или фото.\n"
         "Можно указать приём пищи: <b>обед: гречка</b>.\n\n"
         "Не знаешь свою цель калорий? Напиши /setup — рассчитаю по твоим данным.\n"
-        "Кнопки снизу: 📊 итог дня, 💧 вода, 🔥 статистика, ✏️ повтор вчера, ❓ помощь."
+        "Кнопки снизу: 📊 итог дня, 💧 вода, 🔥 статистика, ✏️ повтор вчера, ❓ помощь, ⚙️ ещё."
     ),
     "help": (
         "Как пользоваться:\n"
@@ -32,6 +32,7 @@ RU: dict[str, str] = {
         "/undo — удалить последнюю запись\n"
         "/reset — удалить все записи еды, с подтверждением; /reset all — полный сброс дневника\n"
         "/card — красивая картинка-итог для сторис\n"
+        "/chart — график калорий за 14 дней\n"
         "/stats — неделя или месяц: среднее, график, стрик, вес, достижения 🏅\n"
         "/weight 75.5 — записать вес тела\n"
         "/water — +1 стакан; /water 5 — установить; /waterlimit 10 — своя норма\n"
@@ -124,6 +125,22 @@ RU: dict[str, str] = {
     "btn.reset_all": "⚠️ Полный сброс",
     "btn.undo": "↩️ Отменить последнюю",
     "ok.undone": "↩️ Удалил: {name}, {grams} г.\nИтог: /today",
+    "ok.undone_batch": "↩️ Удалил записанное: {n} поз.\nИтог: /today",
+    "ok.undo_expired": "Это уже отменено.",
+    "ok.more_title": "⚙️ Быстрые команды — нажми нужную:",
+    "ok.more_closed": "Меню закрыто. Открыть: кнопка «Ещё» или /help.",
+    "btn.more": "⚙️ Ещё",
+    "btn.close": "❌ Закрыть",
+    "btn.undo_batch": "↩️ Отменить всё",
+    "btn.menu_setup": "🧮 Цель · /setup",
+    "btn.menu_chart": "📈 График · /chart",
+    "btn.menu_reset": "🗑 Сброс · /reset",
+    "btn.menu_lang": "🌐 Язык · /lang",
+    "btn.menu_backup": "💾 Бэкап · /backup",
+    "btn.menu_export": "📤 Экспорт · /export",
+    "btn.menu_card": "🖼 Карточка · /card",
+    "fmt.chart_title": "📈 Калории · {days} дней",
+    "fmt.chart_target": "Цель {n}",
     "inline.help_title": "Как пользоваться ботом",
     "inline.help_desc": "Напиши продукт и вес, например «банан 120 г»",
     "inline.help_body": "🍌 КБЖУ-бот: пиши продукты и вес — он посчитает калории за день. Начни с /start.",
@@ -308,7 +325,7 @@ EN: dict[str, str] = {
         "I understand portions: <b>one bar</b>, <b>a glass of juice</b>, <b>a slice of pizza</b>. Barcode — digits or a photo.\n"
         "You can name the meal: <b>lunch: buckwheat</b>.\n\n"
         "Don't know your calorie goal? Send /setup — I'll calculate it from your data.\n"
-        "Buttons below: 📊 today, 💧 water, 🔥 stats, ✏️ repeat yesterday, ❓ help."
+        "Buttons below: 📊 today, 💧 water, 🔥 stats, ✏️ repeat yesterday, ❓ help, ⚙️ more."
     ),
     "help": (
         "How to use:\n"
@@ -323,6 +340,7 @@ EN: dict[str, str] = {
         "/undo — remove the last entry\n"
         "/reset — delete all food entries, with confirmation; /reset all — full diary reset\n"
         "/card — a pretty shareable day card\n"
+        "/chart — 14-day calorie chart\n"
         "/stats — week or month: average, chart, streak, weight, badges 🏅\n"
         "/weight 75.5 — log body weight\n"
         "/water — +1 glass; /water 5 — set; /waterlimit 10 — custom goal\n"
@@ -413,6 +431,22 @@ EN: dict[str, str] = {
     "btn.reset_all": "⚠️ Full reset",
     "btn.undo": "↩️ Undo last",
     "ok.undone": "↩️ Removed: {name}, {grams} g.\nSummary: /today",
+    "ok.undone_batch": "↩️ Removed what was logged: {n} items.\nSummary: /today",
+    "ok.undo_expired": "Already undone.",
+    "ok.more_title": "⚙️ Quick commands — tap one:",
+    "ok.more_closed": "Menu closed. Reopen with the «More» button or /help.",
+    "btn.more": "⚙️ More",
+    "btn.close": "❌ Close",
+    "btn.undo_batch": "↩️ Undo all",
+    "btn.menu_setup": "🧮 Goal · /setup",
+    "btn.menu_chart": "📈 Chart · /chart",
+    "btn.menu_reset": "🗑 Reset · /reset",
+    "btn.menu_lang": "🌐 Language · /lang",
+    "btn.menu_backup": "💾 Backup · /backup",
+    "btn.menu_export": "📤 Export · /export",
+    "btn.menu_card": "🖼 Card · /card",
+    "fmt.chart_title": "📈 Calories · {days} days",
+    "fmt.chart_target": "Target {n}",
     "inline.help_title": "How to use the bot",
     "inline.help_desc": "Send a product and weight, e.g. «banana 100 g»",
     "inline.help_body": "🍌 KBJU bot: send foods and weight — it counts the day's calories. Start with /start.",

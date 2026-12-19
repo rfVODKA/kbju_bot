@@ -27,6 +27,7 @@ from telegram.ext import ContextTypes
 
 from .achievements import all_earned, newly_unlocked, progress_line
 from .card import render_day_card
+from .chart import render_calorie_chart
 from .formatting import (
     MEAL_EMOJI,
     fmt_num,
@@ -75,6 +76,13 @@ QUICK_TEXT_ACTIONS = {
     "repeat": "repeat",
     "помощь": "help",
     "help": "help",
+    "еще": "more",
+    "ещё": "more",
+    "меню": "more",
+    "more": "more",
+    "menu": "more",
+    "график": "chart",
+    "chart": "chart",
     "сброс": "reset",
     "сбросить": "reset",
     "очистить": "reset",
@@ -106,12 +114,17 @@ def _lang(user: dict) -> str:
     return lang_of(user)
 
 
+def _local_date(user: dict) -> str:
+    """Today in the user's timezone straight from an already-loaded row (no extra DB read)."""
+    return datetime.now(ZoneInfo(user["timezone"])).date().isoformat()
+
+
 def build_main_keyboard(lang: str = "ru") -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         [
             [KeyboardButton(t("btn.today", lang)), KeyboardButton(t("btn.water", lang))],
             [KeyboardButton(t("btn.stats", lang)), KeyboardButton(t("btn.repeat", lang))],
-            [KeyboardButton(t("btn.help", lang))],
+            [KeyboardButton(t("btn.help", lang)), KeyboardButton(t("btn.more", lang))],
         ],
         resize_keyboard=True,
     )
@@ -127,6 +140,14 @@ def build_today_keyboard(storage: Storage, user_id: int, lang: str = "ru") -> In
     recent = [name for name in storage.recent_names(user_id, 3) if len(f"again:{name}".encode()) <= 64]
     if recent:
         rows.append([InlineKeyboardButton(f"🔁 {name[:18]}", callback_data=f"again:{name}") for name in recent])
+    # Frequent staples (by all-time count) that are not already in the 🔁 row.
+    frequent = [
+        name
+        for name, _count in storage.frequent_foods(user_id, 8)
+        if name not in recent and len(f"again:{name}".encode()) <= 64
+    ][:3]
+    if frequent:
+        rows.append([InlineKeyboardButton(f"🍽 {name[:16]}", callback_data=f"again:{name}") for name in frequent])
     rows.append([InlineKeyboardButton(t("btn.repeat", lang), callback_data="repeat:ask")])
     return InlineKeyboardMarkup(rows)
 
@@ -149,7 +170,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
     storage.ensure_user(user_id)
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     await update.effective_message.reply_text(
         t("welcome", lang), parse_mode="HTML", reply_markup=build_main_keyboard(lang)
     )
@@ -167,7 +189,7 @@ async def show_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     entries, _ = storage.today(user_id)
     user = storage.get_user(user_id)
     lang = _lang(user)
-    water = storage.get_water(user_id, storage.local_date(user_id))
+    water = storage.get_water(user_id, _local_date(user))
     streak = storage.streak_days(user_id)
     text = today_text(entries, user, water, streak, lang=lang)
     if not user.get("reminder_time"):
@@ -180,7 +202,8 @@ async def show_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 async def undo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     entry = storage.undo_today(user_id)
     if entry is None:
         await update.effective_message.reply_text(t("error.no_entries_today", lang))
@@ -202,7 +225,8 @@ async def undo_last(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     storage: Storage = context.application.bot_data["storage"]
     user_id = query.from_user.id
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     entry = storage.undo_today(user_id)
     if entry is None:
         await query.answer(t("error.no_entries_today", lang))
@@ -217,11 +241,55 @@ async def undo_last(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         pass
 
 
+def _remember_batch(context: ContextTypes.DEFAULT_TYPE, user_id: int, entry_ids: list[int]) -> str:
+    """Store entry ids of one log message so ↩️ can undo the whole batch (1h TTL)."""
+    key = secrets.token_hex(3)
+    batches = context.application.bot_data.setdefault("undo_batches", {})
+    now = time.time()
+    for batch_key, batch in list(batches.items()):
+        if now - batch.get("created_at", 0) > 3600:
+            batches.pop(batch_key, None)
+    batches[(user_id, key)] = {"ids": entry_ids, "created_at": now}
+    return key
+
+
+def _batch_undo_keyboard(
+    context: ContextTypes.DEFAULT_TYPE, user_id: int, entry_ids: list[int], lang: str
+) -> InlineKeyboardMarkup:
+    if len(entry_ids) <= 1:
+        return _undo_keyboard(lang)
+    key = _remember_batch(context, user_id, entry_ids)
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(t("btn.undo_batch", lang), callback_data=f"undob:{key}")]]
+    )
+
+
+async def undo_batch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """↩️ «Отменить всё»: removes every entry logged in that message."""
+    query = update.callback_query
+    storage: Storage = context.application.bot_data["storage"]
+    user_id = query.from_user.id
+    lang = _lang(storage.get_user(user_id))
+    key = query.data.split(":", 1)[1] if ":" in query.data else ""
+    batches = context.application.bot_data.setdefault("undo_batches", {})
+    batch = batches.pop((user_id, key), None)
+    if not batch:
+        await query.answer(t("ok.undo_expired", lang))
+        return
+    deleted = sum(1 for entry_id in batch["ids"] if storage.delete_entry(user_id, entry_id))
+    await query.answer()
+    try:
+        await query.edit_message_text(t("ok.undone_batch", lang, n=deleted))
+    except TelegramError:
+        pass
+
+
 async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/reset — wipe the diary (food only or everything) with an inline confirmation."""
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     keyboard = InlineKeyboardMarkup(
         [
             [InlineKeyboardButton(t("btn.reset", lang), callback_data="reset:entries")],
@@ -237,7 +305,8 @@ async def reset_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     query = update.callback_query
     storage: Storage = context.application.bot_data["storage"]
     user_id = query.from_user.id
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     action = query.data.split(":", 1)[1] if ":" in query.data else "cancel"
     if action == "cancel":
         await query.answer()
@@ -269,7 +338,8 @@ async def reset_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 async def delete_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     if len(context.args) != 1 or not context.args[0].isdigit():
         await update.effective_message.reply_text(t("error.delete_format", lang))
         return
@@ -287,7 +357,8 @@ async def delete_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 async def edit_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     if len(context.args) != 2 or not context.args[0].isdigit():
         await update.effective_message.reply_text(t("error.edit_format", lang))
         return
@@ -316,7 +387,7 @@ async def edit_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             new=fmt_num(new_grams),
             old=fmt_num(entry.grams),
             macros=macros_line(*nutrients, lang),
-            status=_day_status(storage, user_id, lang),
+            status=_day_status(storage, user_id, lang, user),
         ),
         parse_mode="HTML",
     )
@@ -390,7 +461,8 @@ async def waterreminder_command(update: Update, context: ContextTypes.DEFAULT_TY
 async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     if not context.args:
         key = "ok.report_status_on" if storage.get_user(user_id)["weekly_report"] else "ok.report_status_off"
         await update.effective_message.reply_text(t(key, lang))
@@ -409,7 +481,8 @@ async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 async def set_timezone(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     if len(context.args) != 1:
         await update.effective_message.reply_text(t("ok.zone_show", lang, name=storage.get_user(user_id)["timezone"]))
         return
@@ -428,7 +501,8 @@ async def lang_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
     if not context.args or context.args[0].lower() not in {"ru", "en"}:
-        lang = _lang(storage.get_user(user_id))
+        user = storage.get_user(user_id)
+        lang = _lang(user)
         await update.effective_message.reply_text(t("ok.lang_format", lang))
         return
     value = context.args[0].lower()
@@ -439,7 +513,8 @@ async def lang_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def breakfast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     args = [arg.lower() for arg in context.args]
     if args and args[0] in {"clear", "удалить", "очистить"}:
         storage.clear_breakfast(user_id)
@@ -462,7 +537,8 @@ async def breakfast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 async def _save_breakfast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     entries, _ = storage.today(user_id)
     if not entries:
         await update.effective_message.reply_text(t("ok.breakfast_empty", lang))
@@ -478,24 +554,34 @@ async def _save_breakfast(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 async def _log_breakfast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     items = storage.get_breakfast(user_id)
     if not items:
         await update.effective_message.reply_text(t("ok.breakfast_none", lang))
         return
     lines = [t("ok.breakfast_logged", lang)]
+    logged_ids: list[int] = []
     for item in items:
-        storage.add_entry(user_id, item.name, item.grams, (item.kcal, item.protein, item.fat, item.carbs), meal="завтрак")
+        entry = storage.add_entry(
+            user_id, item.name, item.grams, (item.kcal, item.protein, item.fat, item.carbs), meal="завтрак"
+        )
+        logged_ids.append(entry.id)
         lines.append(t("ok.list_item", lang, name=html.escape(item.name), grams=fmt_num(item.grams), kcal=fmt_num(item.kcal)))
-    lines.append(_day_status(storage, user_id, lang))
+    lines.append(_day_status(storage, user_id, lang, user))
     lines.append(_achievements_note(storage, user_id, lang))
-    await update.effective_message.reply_text("\n".join(lines), parse_mode="HTML")
+    await update.effective_message.reply_text(
+        "\n".join(lines),
+        parse_mode="HTML",
+        reply_markup=_batch_undo_keyboard(context, user_id, logged_ids, lang),
+    )
 
 
 async def frequent_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     rows = storage.frequent_foods(user_id)
     if not rows:
         await update.effective_message.reply_text(t("ok.frequent_empty", lang))
@@ -512,7 +598,7 @@ async def frequent_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 def _build_stats_text(storage: Storage, user_id: int, days: int = 7, lang: str | None = None) -> str:
     user = storage.get_user(user_id)
     lang = lang or _lang(user)
-    today_date = date.fromisoformat(storage.local_date(user_id))
+    today_date = date.fromisoformat(_local_date(user))
     dates = [(today_date - timedelta(days=offset)).isoformat() for offset in range(days - 1, -1, -1)]
     daily = storage.daily_totals(user_id, dates[0])
     previous_start = (today_date - timedelta(days=2 * days - 1)).isoformat()
@@ -539,7 +625,8 @@ def _build_stats_text(storage: Storage, user_id: int, days: int = 7, lang: str |
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     days = 7
     if context.args and context.args[0].lower() in {"30", "month", "месяц", "мес"}:
         days = 30
@@ -556,7 +643,8 @@ async def stats_view(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await query.answer()
     storage: Storage = context.application.bot_data["storage"]
     user_id = query.from_user.id
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     try:
         days = int(query.data.split(":")[1])
     except (IndexError, ValueError):
@@ -575,7 +663,7 @@ async def _water_add(update: Update, context: ContextTypes.DEFAULT_TYPE, delta: 
     user_id = _user_id(update)
     user = storage.get_user(user_id)
     lang = _lang(user)
-    day = storage.local_date(user_id)
+    day = _local_date(user)
     glasses = storage.add_water(user_id, day, delta)
     target = user.get("water_target") or WATER_TARGET_FALLBACK
     note = _achievements_note(storage, user_id, lang)
@@ -592,7 +680,7 @@ async def water_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     user_id = _user_id(update)
     user = storage.get_user(user_id)
     lang = _lang(user)
-    day = storage.local_date(user_id)
+    day = _local_date(user)
     if not context.args:
         await _water_add(update, context, 1)
         return
@@ -616,7 +704,8 @@ async def water_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 async def waterlimit_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     current = storage.get_user(user_id).get("water_target") or WATER_TARGET_FALLBACK
     if not context.args:
         await update.effective_message.reply_text(t("ok.waterlimit_show", lang, target=current))
@@ -640,7 +729,7 @@ async def quick_water(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     user = storage.get_user(user_id)
     lang = _lang(user)
     delta = int(query.data.split(":")[1])
-    day = storage.local_date(user_id)
+    day = _local_date(user)
     glasses = storage.add_water(user_id, day, delta)
     target = user.get("water_target") or WATER_TARGET_FALLBACK
     await query.answer(f"💧 {fmt_num(glasses)}/{target}")
@@ -658,7 +747,8 @@ async def quick_water(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def weight_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     if not context.args:
         latest = storage.latest_weight(user_id)
         if latest:
@@ -690,12 +780,13 @@ async def card_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     user_id = _user_id(update)
     entries, totals = storage.today(user_id)
     if not entries:
-        lang = _lang(storage.get_user(user_id))
+        user = storage.get_user(user_id)
+        lang = _lang(user)
         await update.effective_message.reply_text(t("ok.card_empty", lang))
         return
     user = storage.get_user(user_id)
     lang = _lang(user)
-    day = storage.local_date(user_id)
+    day = _local_date(user)
     water_target = user.get("water_target") or WATER_TARGET_FALLBACK
     water = storage.get_water(user_id, day)
     streak = storage.streak_days(user_id)
@@ -722,7 +813,8 @@ async def card_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     payload = storage.dump_json(user_id).encode("utf-8")
     document = io.BytesIO(payload)
     document.name = f"kbju_backup_{storage.local_date(user_id)}.json"
@@ -732,14 +824,109 @@ async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     )
 
 
+async def chart_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/chart — PNG bar chart of the last 14 days with the target line."""
+    storage: Storage = context.application.bot_data["storage"]
+    user_id = _user_id(update)
+    user = storage.get_user(user_id)
+    lang = _lang(user)
+    today_date = date.fromisoformat(_local_date(user))
+    dates = [(today_date - timedelta(days=offset)).isoformat() for offset in range(13, -1, -1)]
+    daily = storage.daily_totals(user_id, dates[0])
+    payload = render_calorie_chart(daily, dates, user.get("target_kcal"), lang)
+    await update.effective_message.reply_photo(
+        photo=io.BytesIO(payload),
+        caption=t("fmt.chart_title", lang, days=14),
+    )
+
+
+def _more_keyboard(lang: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(t("btn.menu_setup", lang), callback_data="cmd:setup"),
+                InlineKeyboardButton(t("btn.menu_chart", lang), callback_data="cmd:chart"),
+            ],
+            [
+                InlineKeyboardButton(t("btn.menu_reset", lang), callback_data="cmd:reset"),
+                InlineKeyboardButton(t("btn.menu_lang", lang), callback_data="cmd:lang"),
+            ],
+            [
+                InlineKeyboardButton(t("btn.menu_backup", lang), callback_data="cmd:backup"),
+                InlineKeyboardButton(t("btn.menu_export", lang), callback_data="cmd:export"),
+            ],
+            [
+                InlineKeyboardButton(t("btn.menu_card", lang), callback_data="cmd:card"),
+                InlineKeyboardButton(t("btn.close", lang), callback_data="cmd:close"),
+            ],
+        ]
+    )
+
+
+async def show_more(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """«⚙️ Ещё» — inline menu of commands that need no arguments."""
+    storage: Storage = context.application.bot_data["storage"]
+    lang = _lang(storage.get_user(_user_id(update)))
+    await update.effective_message.reply_text(
+        t("ok.more_title", lang), reply_markup=_more_keyboard(lang)
+    )
+
+
+async def more_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Buttons of the ⚙️ menu: run a command in place or switch the language."""
+    query = update.callback_query
+    storage: Storage = context.application.bot_data["storage"]
+    user_id = query.from_user.id
+    lang = _lang(storage.get_user(user_id))
+    parts = query.data.split(":")
+    item = parts[1] if len(parts) > 1 else "close"
+    await query.answer()
+    if item == "close":
+        await query.edit_message_text(t("ok.more_closed", lang))
+        return
+    if item == "lang":
+        keyboard = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("🇷🇺 RU", callback_data="cmd:setlang:ru")],
+                [InlineKeyboardButton("🇬🇧 EN", callback_data="cmd:setlang:en")],
+                [InlineKeyboardButton(t("btn.close", lang), callback_data="cmd:close")],
+            ]
+        )
+        try:
+            await query.edit_message_text(t("ok.lang_format", lang), reply_markup=keyboard)
+        except TelegramError:
+            pass
+        return
+    if item == "setlang":
+        value = parts[2] if len(parts) > 2 and parts[2] in {"ru", "en"} else "ru"
+        storage.set_lang(user_id, value)
+        try:
+            await query.edit_message_text(t("ok.lang_ru" if value == "ru" else "ok.lang_en", value))
+        except TelegramError:
+            pass
+        return
+    dispatch = {
+        "setup": setup_command,
+        "reset": reset_command,
+        "chart": chart_command,
+        "backup": backup_command,
+        "export": export_command,
+        "card": card_command,
+    }
+    handler = dispatch.get(item)
+    if handler:
+        await handler(update, context)
+
+
 # ------------------------------------------------------- repeat / export / import
 
 
 async def _start_repeat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
-    lang = _lang(storage.get_user(user_id))
-    today_iso = storage.local_date(user_id)
+    user = storage.get_user(user_id)
+    lang = _lang(user)
+    today_iso = _local_date(user)
     yesterday = (date.fromisoformat(today_iso) - timedelta(days=1)).isoformat()
     entries = storage.entries_for_date(user_id, yesterday)
     if not entries:
@@ -776,16 +963,18 @@ async def repeat_apply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     pending_item = pending.pop((user_id, key), None)
     if not pending_item or pending_item.get("kind") != "repeat":
         storage: Storage = context.application.bot_data["storage"]
-        lang = _lang(storage.get_user(user_id))
+        user = storage.get_user(user_id)
+        lang = _lang(user)
         await query.edit_message_text(t("error.repeat_expired", lang))
         return
     storage: Storage = context.application.bot_data["storage"]
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     lines = [t("ok.repeat_done", lang)]
     for name, grams, nutrients in pending_item["repeat"]:
         storage.add_entry(user_id, name, grams, nutrients)
         lines.append(t("ok.list_item", lang, name=html.escape(name), grams=fmt_num(grams), kcal=fmt_num(nutrients[0])))
-    lines.append(_day_status(storage, user_id, lang))
+    lines.append(_day_status(storage, user_id, lang, user))
     lines.append(_achievements_note(storage, user_id, lang))
     await query.edit_message_text("\n".join(lines), parse_mode="HTML")
 
@@ -805,7 +994,7 @@ async def repeat_last(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     storage.add_entry(user_id, last.name, last.grams, (last.kcal, last.protein, last.fat, last.carbs))
     await query.answer(t("ok.repeat_again", lang, grams=fmt_num(last.grams), kcal=fmt_num(last.kcal)))
     entries, _ = storage.today(user_id)
-    water = storage.get_water(user_id, storage.local_date(user_id))
+    water = storage.get_water(user_id, _local_date(user))
     streak = storage.streak_days(user_id)
     text = today_text(entries, user, water, streak, lang=lang)
     try:
@@ -819,7 +1008,8 @@ async def repeat_last(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def export_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     rows = storage.export_rows(user_id)
     if not rows:
         await update.effective_message.reply_text(t("error.no_export", lang))
@@ -890,7 +1080,8 @@ def parse_import_csv(storage: Storage, user_id: int, text: str) -> tuple[int, li
 async def import_csv(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     document = update.effective_message.document
     try:
         telegram_file = await context.bot.get_file(document.file_id)
@@ -928,7 +1119,8 @@ def _find_recipe(storage: Storage, user_id: int, name: str) -> dict | None:
 async def recipe_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     args = context.args
     pending = context.application.bot_data.setdefault("pending", {})
     if not args:
@@ -1018,7 +1210,7 @@ async def recipe_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             count=count,
             total=fmt_num(nutrients[0]),
         ),
-        _day_status(storage, user_id, lang),
+        _day_status(storage, user_id, lang, user),
         _achievements_note(storage, user_id, lang),
     ]
     await update.effective_message.reply_text("\n".join(lines), parse_mode="HTML")
@@ -1027,7 +1219,8 @@ async def recipe_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 async def _handle_recipe_items(update: Update, context: ContextTypes.DEFAULT_TYPE, raw: str) -> None:
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     pending = context.application.bot_data.setdefault("pending", {})
     state = pending.get((user_id, "recipe"))
     if not state:
@@ -1089,7 +1282,8 @@ async def recipe_apply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     pending = context.application.bot_data.setdefault("pending", {})
     state = pending.pop((user_id, key), None)
     storage: Storage = context.application.bot_data["storage"]
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     if not state or state.get("kind") != "recipe" or state.get("stage") != "portions":
         await query.edit_message_text(t("recipe.expired", lang))
         return
@@ -1118,9 +1312,10 @@ def _achievements_note(storage: Storage, user_id: int, lang: str = "ru") -> str:
     return "".join(t("ok.badges_new", lang, emoji=a.emoji, title=a.title, desc=a.description) for a in new)
 
 
-def _day_status(storage: Storage, user_id: int, lang: str = "ru") -> str:
+def _day_status(storage: Storage, user_id: int, lang: str = "ru", user: dict | None = None) -> str:
     _, totals = storage.today(user_id)
-    user = storage.get_user(user_id)
+    if user is None:
+        user = storage.get_user(user_id)
     target = user.get("target_kcal")
     of = f" / {fmt_num(target)}" if target else ""
     status = target_status(totals[0], target, lang) or ""
@@ -1261,7 +1456,8 @@ async def _offer_portion(
 async def _handle_correction(update: Update, context: ContextTypes.DEFAULT_TYPE, new_grams: float) -> None:
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     entries, _ = storage.today(user_id)
     if not entries:
         await update.effective_message.reply_text(t("error.nothing_correct", lang))
@@ -1278,7 +1474,7 @@ async def _handle_correction(update: Update, context: ContextTypes.DEFAULT_TYPE,
             new=fmt_num(new_grams),
             old=fmt_num(last.grams),
             macros=macros_line(*nutrients, lang),
-            status=_day_status(storage, user_id, lang),
+            status=_day_status(storage, user_id, lang, user),
         ),
         parse_mode="HTML",
     )
@@ -1293,7 +1489,8 @@ async def _handle_single_item(
 ) -> None:
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     recalled = storage.recall_food(user_id, _normalize(item.query))
     if recalled:
         food = Food(recalled["name"], recalled["kcal"], recalled["protein"], recalled["fat"], recalled["carbs"], "Запомнено")
@@ -1308,7 +1505,7 @@ async def _handle_single_item(
                 meal=_meal_label(entry, lang),
                 macros=macros_line(*nutrients, lang),
                 note=note,
-                status=_day_status(storage, user_id, lang),
+                status=_day_status(storage, user_id, lang, user),
                 badges=_achievements_note(storage, user_id, lang),
             ),
             parse_mode="HTML",
@@ -1331,8 +1528,10 @@ async def _handle_multiple_items(
 ) -> None:
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     logged_lines: list[str] = []
+    logged_ids: list[int] = []
     ambiguous: list[FoodItem] = []
     for item in items:
         food: Food | None = None
@@ -1351,6 +1550,7 @@ async def _handle_multiple_items(
             continue
         grams = resolve_grams(item, food)
         entry, nutrients, note = _log_food(storage, user_id, food, grams, meal=item.meal, lang=lang)
+        logged_ids.append(entry.id)
         logged_lines.append(
             t(
                 "ok.list_item",
@@ -1364,10 +1564,12 @@ async def _handle_multiple_items(
     if logged_lines:
         lines = [t("ok.log_list", lang)]
         lines.extend(logged_lines)
-        lines.append(_day_status(storage, user_id, lang))
+        lines.append(_day_status(storage, user_id, lang, user))
         lines.append(_achievements_note(storage, user_id, lang))
         await update.effective_message.reply_text(
-            "\n".join(lines), parse_mode="HTML", reply_markup=_undo_keyboard(lang)
+            "\n".join(lines),
+            parse_mode="HTML",
+            reply_markup=_batch_undo_keyboard(context, user_id, logged_ids, lang),
         )
     for item in ambiguous:
         foods, approximate, throttled = await _find_candidates(context, item.query, user_id)
@@ -1456,7 +1658,8 @@ async def setup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     """/setup — onboarding wizard: sex, age, height, weight, activity, goal."""
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     _setup_state(context.application.bot_data, user_id, create=True)
     await update.effective_message.reply_text(
         t("setup.start", lang), parse_mode="HTML", reply_markup=_sex_keyboard(lang)
@@ -1467,7 +1670,8 @@ async def setup_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     query = update.callback_query
     storage: Storage = context.application.bot_data["storage"]
     user_id = query.from_user.id
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     parts = query.data.split(":")
     action = parts[1] if len(parts) > 1 else ""
     value = parts[2] if len(parts) > 2 else ""
@@ -1541,7 +1745,8 @@ async def setup_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 async def _handle_setup_text(update: Update, context: ContextTypes.DEFAULT_TYPE, state: dict, raw: str) -> None:
     storage: Storage = context.application.bot_data["storage"]
     user_id = _user_id(update)
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     step = state.get("step")
     value_raw = raw.strip().replace(",", ".")
     if step == "age":
@@ -1608,7 +1813,7 @@ def _parse_day_arg(raw: str, today: date) -> date | None:
 def _day_view(
     storage: Storage, user_id: int, user: dict, target: date, lang: str
 ) -> tuple[str, InlineKeyboardMarkup]:
-    today_date = date.fromisoformat(storage.local_date(user_id))
+    today_date = date.fromisoformat(_local_date(user))
     day_iso = target.isoformat()
     entries = storage.entries_for_date(user_id, day_iso)
     water = storage.get_water(user_id, day_iso)
@@ -1632,7 +1837,7 @@ async def day_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     user_id = _user_id(update)
     user = storage.get_user(user_id)
     lang = _lang(user)
-    today_date = date.fromisoformat(storage.local_date(user_id))
+    today_date = date.fromisoformat(_local_date(user))
     if context.args:
         target = _parse_day_arg(context.args[0], today_date)
         if target is None:
@@ -1654,7 +1859,7 @@ async def day_view_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     user_id = query.from_user.id
     user = storage.get_user(user_id)
     lang = _lang(user)
-    today_date = date.fromisoformat(storage.local_date(user_id))
+    today_date = date.fromisoformat(_local_date(user))
     raw = query.data.split(":", 1)[1] if ":" in query.data else "today"
     if raw == "today":
         target = today_date
@@ -1683,7 +1888,7 @@ async def add_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if len(context.args) < 2:
         await update.effective_message.reply_text(t("error.backdate_usage", lang))
         return
-    today_date = date.fromisoformat(storage.local_date(user_id))
+    today_date = date.fromisoformat(_local_date(user))
     target = _parse_day_arg(context.args[0], today_date)
     if target is None:
         await update.effective_message.reply_text(t("error.date_format", lang))
@@ -1789,6 +1994,12 @@ async def find_food(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if quick_action == "help":
         await help_command(update, context)
         return
+    if quick_action == "more":
+        await show_more(update, context)
+        return
+    if quick_action == "chart":
+        await chart_command(update, context)
+        return
     if quick_action == "reset":
         await reset_command(update, context)
         return
@@ -1845,7 +2056,8 @@ async def choose_food(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     user_id = query.from_user.id
     pending = context.application.bot_data.setdefault("pending", {})
     storage: Storage = context.application.bot_data["storage"]
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     if action == "cancel":
         cancelled = pending.pop((user_id, key), None)
         if cancelled and cancelled.get("kind") == "repeat":
@@ -1876,7 +2088,7 @@ async def choose_food(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 meal=_meal_label(entry, lang),
                 macros=macros_line(*nutrients, lang),
                 note=note,
-                status=_day_status(storage, user_id, lang),
+                status=_day_status(storage, user_id, lang, user),
                 badges=_achievements_note(storage, user_id, lang),
             ),
             parse_mode="HTML",
@@ -1905,7 +2117,7 @@ async def choose_food(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             meal=_meal_label(entry, lang),
             macros=macros_line(*nutrients, lang),
             note=note,
-            status=_day_status(storage, user_id, lang),
+            status=_day_status(storage, user_id, lang, user),
             badges=_achievements_note(storage, user_id, lang),
         ),
         parse_mode="HTML",
@@ -1921,7 +2133,8 @@ async def inline_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     inline_query = update.inline_query
     storage: Storage = context.application.bot_data["storage"]
     user_id = inline_query.from_user.id
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     raw = (inline_query.query or "").strip()
     results: list[InlineQueryResultArticle] = []
     if raw:
@@ -1984,7 +2197,8 @@ def _decode_barcode(image_bytes: bytes) -> str | None:
 async def photo_barcode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     storage: Storage = context.application.bot_data["storage"]
     user_id = update.effective_user.id
-    lang = _lang(storage.get_user(user_id))
+    user = storage.get_user(user_id)
+    lang = _lang(user)
     photos = update.effective_message.photo
     photo = await context.bot.get_file(photos[-1].file_id)
     image_bytes = bytes(await photo.download_as_bytearray())
